@@ -1,0 +1,1566 @@
+import os
+import glob
+import re
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib import colors as mcolors
+
+
+print("Plot_Waveform_Area_Comparison_Options_CONSISTENT_IDS_v6.py LOADED")
+
+
+# ======================================================
+# USER SETTINGS
+# ======================================================
+
+BASE_DIR = r"C:\Users\rose\Documents\Scripts\AM FM HandMaps"
+
+ANALYSIS_DIR = os.path.join(BASE_DIR, "polygon_area_frequency_trends_pooled_hands")
+SUBJECT_FREQ_CSV = os.path.join(ANALYSIS_DIR, "area_subject_frequency_means.csv")
+
+OUT_DIR = os.path.join(
+    ANALYSIS_DIR,
+    "waveform_comparison_plot_options_consistent_ids_v6"
+)
+os.makedirs(OUT_DIR, exist_ok=True)
+
+SAVE_DPI = 300
+PLOT_FORMATS = ["png", "pdf", "svg"]
+
+WAVEFORMS = ["AM", "FM"]
+
+FREQUENCY_ORDER_HZ = [1000, 2000, 4000, 6000, 8000, 12000]
+
+DISPLAY_FREQ_OFFSET_HZ_BY_WAVEFORM = {
+    "AM": 0,
+    "FM": -1000,
+}
+
+
+# ======================================================
+# PARTICIPANT ID CONSISTENCY SETTINGS
+# ======================================================
+
+HANDMAP_PARTICIPANT_LABEL_MAP_CSV = (
+    r"C:\Users\rose\Documents\Scripts\AM FM HandMaps"
+    r"\out_grouped_overlay_heatmaps_PUBLICATION_CLEAN"
+    r"\participant_anonymization_key.csv"
+)
+
+SUBJECT_ALIAS_MAP = {
+    "Veronika_Sensory": "Veronika",
+    "VeronikaSensory": "Veronika",
+    "Veronika Sensory": "Veronika",
+    "Veronika-Sensory": "Veronika",
+}
+
+SUBJECT_ALIAS_CASE_INSENSITIVE = True
+
+ASSIGN_NEW_IDS_FOR_UNMAPPED_SUBJECTS = True
+EXPECTED_N_PARTICIPANTS_TOTAL = 10
+
+
+# ======================================================
+# OPTIONAL FILTERS
+# ======================================================
+
+FILTER_PARTICIPANTS = None
+FILTER_WAVEFORMS = None
+FILTER_HAND_GROUPS = None
+FILTER_PLOT_FREQS_HZ = None
+
+
+# ======================================================
+# WHICH METRICS / PLOTS TO MAKE
+# ======================================================
+
+METRICS_TO_PLOT = [
+    "absolute",
+    "global_normalized",
+    "within_waveform_normalized",
+]
+
+MAKE_GROUP_MEAN_COMPARISON = True
+MAKE_PAIRED_WAVEFORM_PLOTS = True
+MAKE_WAVEFORM_DIFFERENCE_PLOTS = True
+MAKE_PARTICIPANT_TRAJECTORY_PLOTS = True
+
+REQUIRE_COMPLETE_PAIRS_FOR_PAIRED_PLOT = False
+
+
+# ======================================================
+# STYLE SETTINGS
+# ======================================================
+
+AM_COLOR = "#1f77b4"
+FM_COLOR = "#ff7f0e"
+GROUP_COLOR = "black"
+
+# Participant-level styling requested
+PARTICIPANT_LINE_ALPHA = 0.5
+PARTICIPANT_LINE_WIDTH = 1.2
+PARTICIPANT_POINT_ALPHA = 0.3
+PARTICIPANT_POINT_SIZE = 46
+PARTICIPANT_POINT_EDGE_COLOR = "white"
+PARTICIPANT_POINT_EDGE_WIDTH = 0.5
+
+# Participant colours matched to the existing handmap legend.
+# The handmap legend used the "turbo" colormap across P001-P009.
+# Keep P001-P009 on that original 9-participant scale so their colours
+# do not shift now that P010 is included in the area plots.
+PARTICIPANT_CMAP_NAME = "turbo"
+
+HANDMAP_PARTICIPANT_COLOR_ORDER = [
+    "P001", "P002", "P003", "P004", "P005",
+    "P006", "P007", "P008", "P009",
+]
+
+# P010 was not part of the original left-hand handmap legend, so give it a
+# fixed extra colour without changing P001-P009.
+EXTRA_PARTICIPANT_COLORS = {
+    "P010": "#7f7f7f",
+}
+
+PAIR_JITTER_STEP = 0.012
+PAIR_JITTER_MODULO = 5
+
+# Group summary styling
+GROUP_LINE_WIDTH = 3.2
+GROUP_POINT_COLOR = "black"
+GROUP_POINT_EDGE_COLOR = "black"
+GROUP_ERRORBAR_COLOR = "black"
+GROUP_MARKER_SIZE = 8
+GROUP_ERRORBAR_LINEWIDTH = 2.4
+GROUP_CAP_SIZE = 6
+GROUP_CAP_THICKNESS = 2.4
+GROUP_POINT_LINEWIDTH = 0.0
+
+
+# ======================================================
+# PAIRED PLOT / LEGEND SETTINGS
+# ======================================================
+
+PAIRED_PLOT_COLOR_POINTS_BY_PARTICIPANT = True
+
+# Keep legends separate from the main paired plot
+DRAW_LEGEND_ON_PAIRED_PLOT = False
+SAVE_PAIRED_LEGENDS_SEPARATELY = True
+
+LEGEND_FORMATS = ["svg", "pdf", "png"]
+LEGEND_DPI = 300
+LEGEND_FRAMEON = False
+LEGEND_TITLE_FONT_SIZE = 10
+
+# Separate legend 1: waveform / group summary
+SUMMARY_LEGEND_WIDTH_IN = 4.2
+SUMMARY_LEGEND_HEIGHT_IN = 1.8
+SUMMARY_LEGEND_FONT_SIZE = 9
+
+# Separate legend 2: participant IDs
+PARTICIPANT_LEGEND_WIDTH_IN = 3.8
+PARTICIPANT_LEGEND_HEIGHT_IN = 2.6
+PARTICIPANT_LEGEND_FONT_SIZE = 9
+PARTICIPANT_LEGEND_NCOL = 2
+
+
+# ======================================================
+# BASIC HELPERS
+# ======================================================
+
+def safe_label(s):
+    return str(s).replace(" ", "_").replace("/", "-").replace("\\", "-")
+
+
+def freq_label(freq_hz):
+    khz = float(freq_hz) / 1000.0
+    if khz.is_integer():
+        return f"{int(khz)} kHz"
+    return f"{khz:g} kHz"
+
+
+def ordered_freqs(df, freq_col="plot_freq_hz"):
+    if freq_col not in df.columns:
+        freq_col = "freq_hz"
+
+    present = sorted(
+        int(round(float(x)))
+        for x in df[freq_col].dropna().unique()
+    )
+
+    if FREQUENCY_ORDER_HZ is None:
+        return present
+
+    order = [int(x) for x in FREQUENCY_ORDER_HZ]
+    ordered = [x for x in order if x in present]
+    extras = [x for x in present if x not in ordered]
+
+    return ordered + extras
+
+
+def set_frequency_axis(ax, freqs, rotation=0):
+    positions = list(range(len(freqs)))
+    labels = [freq_label(f) for f in freqs]
+
+    ax.set_xticks(positions)
+    ax.set_xticklabels(
+        labels,
+        rotation=rotation,
+        ha="right" if rotation else "center",
+    )
+    ax.set_xlim(-0.5, len(freqs) - 0.5)
+
+
+def apply_common_axes_format(ax):
+    ax.grid(True, axis="y", alpha=0.25)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def save_fig(fig, name):
+    for ext in PLOT_FORMATS:
+        path = os.path.join(OUT_DIR, f"{name}.{ext}")
+        fig.savefig(path, dpi=SAVE_DPI, bbox_inches="tight")
+        print("Wrote:", path)
+
+
+def waveform_color(waveform):
+    wf = str(waveform).upper()
+
+    if wf == "AM":
+        return AM_COLOR
+    if wf == "FM":
+        return FM_COLOR
+
+    return "gray"
+
+
+def waveform_marker(waveform):
+    wf = str(waveform).upper()
+
+    if wf == "AM":
+        return "o"
+    if wf == "FM":
+        return "s"
+
+    return "o"
+
+
+def waveform_offset(waveform):
+    wf = str(waveform).upper()
+
+    if wf == "AM":
+        return -0.18
+    if wf == "FM":
+        return 0.18
+
+    return 0.0
+
+
+def build_handmap_matched_participant_color_map():
+    """
+    Build a fixed participant-colour map that matches the existing handmap legend.
+
+    Important:
+    P001-P009 are sampled from the same "turbo" colormap scale used for the
+    handmap legend. P010 is assigned separately so adding it here does not
+    shift the colours of P001-P009.
+    """
+    ids = [str(p) for p in HANDMAP_PARTICIPANT_COLOR_ORDER]
+    cmap = plt.get_cmap(PARTICIPANT_CMAP_NAME)
+
+    out = {}
+
+    if len(ids) == 1:
+        out[ids[0]] = cmap(0.55)
+    else:
+        for i, participant_id in enumerate(ids):
+            t = i / (len(ids) - 1)
+            out[participant_id] = cmap(t)
+
+    for participant_id, color in EXTRA_PARTICIPANT_COLORS.items():
+        out[str(participant_id)] = mcolors.to_rgba(color)
+
+    return out
+
+
+def make_participant_color_map(participant_ids):
+    """
+    Return participant colours using the fixed handmap-matched colour mapping.
+    """
+    ids_present = sorted(str(p) for p in participant_ids)
+    fixed_color_map = build_handmap_matched_participant_color_map()
+
+    missing = [pid for pid in ids_present if pid not in fixed_color_map]
+    if missing:
+        raise RuntimeError(
+            "These participant IDs are missing from the fixed participant colour map: "
+            + ", ".join(missing)
+            + "\nAdd them to HANDMAP_PARTICIPANT_COLOR_ORDER or EXTRA_PARTICIPANT_COLORS."
+        )
+
+    return {
+        participant_id: fixed_color_map[participant_id]
+        for participant_id in ids_present
+    }
+
+
+def make_participant_jitter_map(participant_ids):
+    participant_ids = sorted(str(p) for p in participant_ids)
+
+    jitter_map = {}
+
+    for i, participant_id in enumerate(participant_ids):
+        jitter_map[participant_id] = (
+            ((i % PAIR_JITTER_MODULO) - ((PAIR_JITTER_MODULO - 1) / 2))
+            * PAIR_JITTER_STEP
+        )
+
+    return jitter_map
+
+
+# ======================================================
+# PARTICIPANT ID CONSISTENCY
+# ======================================================
+
+def canonicalize_subject_label(subject):
+    if pd.isna(subject):
+        return ""
+
+    raw = str(subject).strip()
+
+    if not raw:
+        return raw
+
+    if SUBJECT_ALIAS_CASE_INSENSITIVE:
+        alias_lookup = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in SUBJECT_ALIAS_MAP.items()
+        }
+        return alias_lookup.get(raw.lower(), raw)
+
+    alias_lookup = {
+        str(k).strip(): str(v).strip()
+        for k, v in SUBJECT_ALIAS_MAP.items()
+    }
+
+    return alias_lookup.get(raw, raw)
+
+
+def read_handmap_participant_label_map():
+    path = HANDMAP_PARTICIPANT_LABEL_MAP_CSV
+
+    if not os.path.exists(path):
+        raise RuntimeError(
+            "Could not find participant anonymization key:\n"
+            f"{path}"
+        )
+
+    m = pd.read_csv(path)
+    m = m.copy()
+
+    possible_subject_cols = [
+        "original_subject_label",
+        "subject",
+        "canonical_subject",
+        "raw_subject",
+        "subject_original",
+        "original_subject",
+        "participant",
+        "participant_name",
+        "name",
+    ]
+
+    possible_label_cols = [
+        "figure_label",
+        "participant_id",
+        "anonymized_subject",
+        "anonymized_label",
+        "anonymous_label",
+        "anon_label",
+        "display_label",
+        "label",
+        "public_label",
+    ]
+
+    subject_col = next((c for c in possible_subject_cols if c in m.columns), None)
+    label_col = next((c for c in possible_label_cols if c in m.columns), None)
+
+    if subject_col is None or label_col is None:
+        raise RuntimeError(
+            "Could not identify subject/participant label columns in the anonymization key.\n"
+            f"File: {path}\n"
+            f"Columns found: {list(m.columns)}\n\n"
+            "Expected columns similar to:\n"
+            "original_subject_label, figure_label\n"
+            "or\n"
+            "subject, participant_id"
+        )
+
+    m = m[[subject_col, label_col]].copy()
+    m.columns = ["subject_from_handmap", "participant_id"]
+
+    m["subject_from_handmap"] = m["subject_from_handmap"].astype(str).str.strip()
+    m["canonical_subject"] = m["subject_from_handmap"].apply(canonicalize_subject_label)
+    m["participant_id"] = m["participant_id"].astype(str).str.strip()
+
+    m = m[m["canonical_subject"] != ""].copy()
+    m = m[m["participant_id"] != ""].copy()
+
+    p_like = m["participant_id"].str.match(r"^P\d+$", case=False, na=False)
+    if p_like.any():
+        m = m[p_like].copy()
+
+    duplicated = m[m["canonical_subject"].duplicated(keep=False)]
+
+    if len(duplicated):
+        check = (
+            duplicated
+            .groupby("canonical_subject")["participant_id"]
+            .nunique()
+            .reset_index(name="n_ids")
+        )
+        bad = check[check["n_ids"] > 1]
+
+        if len(bad):
+            raise RuntimeError(
+                "The participant anonymization key maps the same canonical subject "
+                "to multiple participant IDs:\n"
+                + duplicated.to_string(index=False)
+            )
+
+    final_map = (
+        m.drop_duplicates(subset=["canonical_subject"])
+        .set_index("canonical_subject")["participant_id"]
+        .to_dict()
+    )
+
+    loaded_copy_path = os.path.join(OUT_DIR, "participant_anonymization_key_loaded.csv")
+    m.to_csv(loaded_copy_path, index=False)
+    print("Wrote:", loaded_copy_path)
+
+    return final_map, path
+
+
+def next_available_participant_id(existing_ids):
+    nums = []
+
+    for pid in existing_ids:
+        s = str(pid).strip().upper()
+        match = re.match(r"^P(\d+)$", s)
+
+        if match:
+            nums.append(int(match.group(1)))
+
+    next_num = max(nums) + 1 if nums else 1
+
+    while f"P{next_num:03d}" in existing_ids:
+        next_num += 1
+
+    return f"P{next_num:03d}"
+
+
+def apply_consistent_participant_ids(df):
+    df = df.copy()
+
+    if "subject" not in df.columns:
+        raise RuntimeError(
+            "The area summary CSV must contain a subject column so participant "
+            "IDs can be aligned to the handmap figures."
+        )
+
+    df["subject_original"] = df["subject"].astype(str).str.strip()
+    df["canonical_subject"] = df["subject_original"].apply(canonicalize_subject_label)
+
+    handmap_map, map_path = read_handmap_participant_label_map()
+
+    mapping_used = dict(handmap_map)
+    used_ids = set(mapping_used.values())
+
+    subjects_present = sorted(
+        s for s in df["canonical_subject"].dropna().astype(str).unique()
+        if str(s).strip()
+    )
+
+    newly_assigned = []
+
+    for subject in subjects_present:
+        if subject in mapping_used:
+            continue
+
+        if not ASSIGN_NEW_IDS_FOR_UNMAPPED_SUBJECTS:
+            raise RuntimeError(
+                "Subject was not found in the existing participant map:\n"
+                f"{subject}\n\n"
+                "Add it to the anonymization key or enable "
+                "ASSIGN_NEW_IDS_FOR_UNMAPPED_SUBJECTS."
+            )
+
+        new_id = next_available_participant_id(used_ids)
+        mapping_used[subject] = new_id
+        used_ids.add(new_id)
+        newly_assigned.append({
+            "canonical_subject": subject,
+            "participant_id": new_id,
+            "reason": "not present in existing map; assigned next available ID",
+        })
+
+    df["participant_id"] = df["canonical_subject"].map(mapping_used)
+
+    if df["participant_id"].isna().any():
+        missing = (
+            df[df["participant_id"].isna()]["canonical_subject"]
+            .drop_duplicates()
+            .sort_values()
+        )
+        raise RuntimeError(
+            "Some subjects could not be assigned participant IDs:\n"
+            + "\n".join(str(x) for x in missing)
+        )
+
+    audit_rows = []
+
+    for subject in subjects_present:
+        audit_rows.append({
+            "canonical_subject": subject,
+            "participant_id": mapping_used.get(subject),
+            "source": (
+                "existing_anonymization_key"
+                if subject in handmap_map
+                else "newly_assigned"
+            ),
+        })
+
+    audit_df = pd.DataFrame(audit_rows).sort_values("participant_id")
+
+    audit_path = os.path.join(
+        OUT_DIR,
+        "participant_id_mapping_used_for_comparison_plots.csv"
+    )
+    audit_df.to_csv(audit_path, index=False)
+
+    print("\nParticipant ID mapping used for comparison plots:")
+    print(audit_df.to_string(index=False))
+    print("Wrote:", audit_path)
+
+    if newly_assigned:
+        new_path = os.path.join(OUT_DIR, "newly_assigned_participant_ids.csv")
+        pd.DataFrame(newly_assigned).to_csv(new_path, index=False)
+        print("\nNew participant IDs assigned:")
+        print(pd.DataFrame(newly_assigned).to_string(index=False))
+        print("Wrote:", new_path)
+
+    n_participants = df["participant_id"].nunique()
+    print("\nNumber of participants included:", n_participants)
+
+    if EXPECTED_N_PARTICIPANTS_TOTAL is not None and n_participants != EXPECTED_N_PARTICIPANTS_TOTAL:
+        print(
+            "\nWARNING: expected "
+            f"{EXPECTED_N_PARTICIPANTS_TOTAL} participants, but found {n_participants}."
+        )
+        print("Check participant_id_mapping_used_for_comparison_plots.csv")
+
+    return df
+
+
+# ======================================================
+# DATA LOADING / PREPARATION
+# ======================================================
+
+def add_plot_frequency_columns(df):
+    df = df.copy()
+
+    if "plot_freq_hz" not in df.columns:
+        if "freq_hz" not in df.columns:
+            raise RuntimeError("CSV needs either plot_freq_hz or freq_hz.")
+
+        df["plot_freq_hz"] = pd.to_numeric(df["freq_hz"], errors="coerce")
+
+        waveform = df["waveform_type"].astype(str).str.upper()
+
+        for wf, offset_hz in DISPLAY_FREQ_OFFSET_HZ_BY_WAVEFORM.items():
+            mask = waveform.eq(str(wf).upper())
+            df.loc[mask, "plot_freq_hz"] = (
+                df.loc[mask, "plot_freq_hz"] + float(offset_hz)
+            )
+
+    df["plot_freq_hz"] = pd.to_numeric(df["plot_freq_hz"], errors="coerce")
+    df["plot_freq_khz"] = df["plot_freq_hz"] / 1000.0
+
+    return df
+
+
+def add_hand_group_if_missing(df):
+    df = df.copy()
+
+    if "analysis_hand_group" in df.columns:
+        df["analysis_hand_group"] = df["analysis_hand_group"].astype(str)
+        return df
+
+    if "handedness" in df.columns:
+        df["analysis_hand_group"] = df["handedness"].astype(str)
+    else:
+        df["analysis_hand_group"] = "pooled"
+
+    return df
+
+
+def join_unique_text(values):
+    vals = sorted(
+        set(
+            str(v)
+            for v in values
+            if pd.notna(v) and str(v).strip() and str(v) != "nan"
+        )
+    )
+    return ",".join(vals)
+
+
+def collapse_duplicate_rows_after_mapping(df):
+    df = df.copy()
+
+    group_cols = [
+        "participant_id",
+        "canonical_subject",
+        "waveform_type",
+        "analysis_hand_group",
+        "plot_freq_hz",
+        "plot_freq_khz",
+    ]
+
+    agg_dict = {
+        "subject_original": join_unique_text,
+        "mean_area": "mean",
+    }
+
+    optional_sum_cols = ["n_replicates"]
+
+    optional_text_cols = [
+        "subject",
+        "handedness_values",
+        "original_freq_hz_values",
+    ]
+
+    optional_mean_cols = [
+        "freq_hz",
+        "freq_khz",
+        "sd_replicates_area",
+        "sem_replicates_area",
+        "median_area",
+        "min_area",
+        "max_area",
+    ]
+
+    for col in optional_sum_cols:
+        if col in df.columns:
+            agg_dict[col] = "sum"
+
+    for col in optional_text_cols:
+        if col in df.columns:
+            agg_dict[col] = join_unique_text
+
+    for col in optional_mean_cols:
+        if col in df.columns:
+            agg_dict[col] = "mean"
+
+    collapsed = (
+        df
+        .groupby(group_cols, as_index=False)
+        .agg(agg_dict)
+    )
+
+    collapsed["subject"] = collapsed["canonical_subject"]
+
+    return collapsed
+
+
+def add_global_normalization(df):
+    df = df.copy()
+
+    if "mean_area" not in df.columns:
+        raise RuntimeError("CSV must contain mean_area.")
+
+    df["area_percent_of_participant_global_mean"] = np.nan
+
+    group_cols = ["participant_id", "analysis_hand_group"]
+
+    for _, idx in df.groupby(group_cols).groups.items():
+        g = df.loc[idx].copy()
+        denom = g["mean_area"].mean()
+
+        if pd.notna(denom) and denom > 0:
+            df.loc[idx, "area_percent_of_participant_global_mean"] = (
+                df.loc[idx, "mean_area"] / denom
+            ) * 100.0
+
+    return df
+
+
+def add_within_waveform_normalization(df):
+    df = df.copy()
+
+    df["area_percent_of_participant_mean"] = np.nan
+
+    group_cols = ["participant_id", "waveform_type", "analysis_hand_group"]
+
+    for _, idx in df.groupby(group_cols).groups.items():
+        g = df.loc[idx].copy()
+        denom = g["mean_area"].mean()
+
+        if pd.notna(denom) and denom > 0:
+            df.loc[idx, "area_percent_of_participant_mean"] = (
+                df.loc[idx, "mean_area"] / denom
+            ) * 100.0
+
+    return df
+
+
+def load_subject_frequency_table():
+    if not os.path.exists(SUBJECT_FREQ_CSV):
+        raise RuntimeError(f"Could not find CSV: {SUBJECT_FREQ_CSV}")
+
+    df = pd.read_csv(SUBJECT_FREQ_CSV)
+
+    required = ["waveform_type", "mean_area", "subject"]
+    missing = [c for c in required if c not in df.columns]
+
+    if missing:
+        raise RuntimeError(f"CSV missing required columns: {missing}")
+
+    df = df.copy()
+    df["waveform_type"] = df["waveform_type"].astype(str).str.upper()
+
+    df = apply_consistent_participant_ids(df)
+    df = add_hand_group_if_missing(df)
+    df = add_plot_frequency_columns(df)
+
+    df["mean_area"] = pd.to_numeric(df["mean_area"], errors="coerce")
+    df["plot_freq_hz"] = pd.to_numeric(df["plot_freq_hz"], errors="coerce")
+    df["plot_freq_khz"] = pd.to_numeric(df["plot_freq_khz"], errors="coerce")
+
+    df = df[df["waveform_type"].isin(WAVEFORMS)].copy()
+    df = df[df["plot_freq_hz"].notna()].copy()
+    df = df[df["mean_area"].notna()].copy()
+
+    df = collapse_duplicate_rows_after_mapping(df)
+
+    df = add_global_normalization(df)
+    df = add_within_waveform_normalization(df)
+
+    if FILTER_PARTICIPANTS is not None:
+        keep = {str(x) for x in FILTER_PARTICIPANTS}
+        df = df[df["participant_id"].astype(str).isin(keep)].copy()
+
+    if FILTER_WAVEFORMS is not None:
+        keep = {str(x).upper() for x in FILTER_WAVEFORMS}
+        df = df[df["waveform_type"].astype(str).str.upper().isin(keep)].copy()
+
+    if FILTER_HAND_GROUPS is not None:
+        keep = {str(x) for x in FILTER_HAND_GROUPS}
+        df = df[df["analysis_hand_group"].astype(str).isin(keep)].copy()
+
+    if FILTER_PLOT_FREQS_HZ is not None:
+        keep = {int(x) for x in FILTER_PLOT_FREQS_HZ}
+        df = df[df["plot_freq_hz"].round().astype("Int64").isin(keep)].copy()
+
+    if len(df) == 0:
+        raise RuntimeError("No rows left after filtering.")
+
+    return df
+
+
+# ======================================================
+# METRICS
+# ======================================================
+
+METRIC_SPECS = {
+    "absolute": {
+        "column": "mean_area",
+        "ylabel": "Percept area (aligned template pixels)",
+        "difference_ylabel": "AM - FM area (aligned template pixels)",
+        "title_label": "absolute percept area",
+        "file_label": "absolute",
+        "reference_line": None,
+    },
+    "global_normalized": {
+        "column": "area_percent_of_participant_global_mean",
+        "ylabel": "Area (% of participant mean across AM and FM)",
+        "difference_ylabel": "AM - FM normalized area (percentage points)",
+        "title_label": "globally normalized percept area",
+        "file_label": "global_normalized",
+        "reference_line": 100,
+    },
+    "within_waveform_normalized": {
+        "column": "area_percent_of_participant_mean",
+        "ylabel": "Area (% of participant mean within waveform)",
+        "difference_ylabel": "AM - FM within-waveform normalized area (percentage points)",
+        "title_label": "within-waveform normalized percept area",
+        "file_label": "within_waveform_normalized",
+        "reference_line": 100,
+    },
+}
+
+
+def get_metric_spec(metric_key):
+    if metric_key not in METRIC_SPECS:
+        raise RuntimeError(f"Unknown metric: {metric_key}")
+
+    return METRIC_SPECS[metric_key]
+
+
+def check_metric_available(df, metric_key):
+    spec = get_metric_spec(metric_key)
+    col = spec["column"]
+
+    if col not in df.columns:
+        print(f"Skipping metric {metric_key}: missing column {col}")
+        return False
+
+    if df[col].notna().sum() == 0:
+        print(f"Skipping metric {metric_key}: column {col} is all NaN")
+        return False
+
+    return True
+
+
+# ======================================================
+# GROUP STATS / PAIRING
+# ======================================================
+
+def group_waveform_stats(df, value_col):
+    group_cols = [
+        "waveform_type",
+        "analysis_hand_group",
+        "plot_freq_hz",
+        "plot_freq_khz",
+    ]
+
+    out = (
+        df.dropna(subset=[value_col])
+        .groupby(group_cols, as_index=False)
+        .agg(
+            n_participants=("participant_id", "nunique"),
+            mean_value=(value_col, "mean"),
+            sd_value=(value_col, "std"),
+            median_value=(value_col, "median"),
+        )
+    )
+
+    out["sd_value"] = out["sd_value"].fillna(0.0)
+    out["sem_value"] = out["sd_value"] / np.sqrt(out["n_participants"])
+    out["sem_value"] = out["sem_value"].fillna(0.0)
+
+    return out
+
+
+def make_waveform_pivot(df, value_col):
+    pivot = (
+        df.pivot_table(
+            index=[
+                "participant_id",
+                "analysis_hand_group",
+                "plot_freq_hz",
+                "plot_freq_khz",
+            ],
+            columns="waveform_type",
+            values=value_col,
+            aggfunc="mean",
+        )
+        .reset_index()
+    )
+
+    pivot.columns.name = None
+
+    return pivot
+
+
+def make_difference_table(df, value_col):
+    pivot = make_waveform_pivot(df, value_col)
+
+    if "AM" not in pivot.columns or "FM" not in pivot.columns:
+        return pd.DataFrame()
+
+    pivot = pivot.dropna(subset=["AM", "FM"]).copy()
+    pivot["AM_minus_FM"] = pivot["AM"] - pivot["FM"]
+
+    return pivot
+
+
+def print_pairing_check(df, value_col, metric_key):
+    pivot = make_waveform_pivot(df, value_col)
+
+    if "AM" not in pivot.columns:
+        pivot["AM"] = np.nan
+    if "FM" not in pivot.columns:
+        pivot["FM"] = np.nan
+
+    unpaired = pivot[pivot["AM"].isna() | pivot["FM"].isna()].copy()
+
+    print(f"\nPairing check for {metric_key}:")
+    print("Total participant-frequency rows:", len(pivot))
+    print("Unpaired participant-frequency rows:", len(unpaired))
+
+    if len(unpaired):
+        print(unpaired.to_string(index=False))
+
+    out_path = os.path.join(OUT_DIR, f"pairing_check_{metric_key}.csv")
+    pivot.to_csv(out_path, index=False)
+    print("Wrote:", out_path)
+
+    if len(unpaired):
+        unpaired_path = os.path.join(OUT_DIR, f"unpaired_rows_{metric_key}.csv")
+        unpaired.to_csv(unpaired_path, index=False)
+        print("Wrote:", unpaired_path)
+
+
+def keep_only_complete_pairs(df, value_col):
+    pivot = make_waveform_pivot(df, value_col)
+
+    if "AM" not in pivot.columns or "FM" not in pivot.columns:
+        return pd.DataFrame(columns=df.columns)
+
+    complete_keys = (
+        pivot.dropna(subset=["AM", "FM"])[
+            ["participant_id", "analysis_hand_group", "plot_freq_hz"]
+        ]
+        .drop_duplicates()
+        .copy()
+    )
+
+    merged = df.merge(
+        complete_keys,
+        on=["participant_id", "analysis_hand_group", "plot_freq_hz"],
+        how="inner",
+    )
+
+    return merged
+
+
+# ======================================================
+# SEPARATE LEGEND HELPERS
+# ======================================================
+
+def save_paired_group_summary_legend(metric_file_label, hand_group):
+    """
+    Save a standalone legend explaining only the group summary markers.
+
+    This intentionally does NOT draw real errorbar objects, because those can
+    appear as large unwanted vertical bars in the standalone legend figure.
+    """
+    fig = plt.figure(figsize=(3.4, 1.1))
+    ax = fig.add_subplot(111)
+    ax.axis("off")
+
+    handles = [
+        Line2D(
+            [0], [0],
+            marker=waveform_marker("AM"),
+            color="none",
+            linestyle="none",
+            markerfacecolor=GROUP_POINT_COLOR,
+            markeredgecolor=GROUP_POINT_EDGE_COLOR,
+            markeredgewidth=1.2,
+            markersize=8,
+        ),
+        Line2D(
+            [0], [0],
+            marker=waveform_marker("FM"),
+            color="none",
+            linestyle="none",
+            markerfacecolor=GROUP_POINT_COLOR,
+            markeredgecolor=GROUP_POINT_EDGE_COLOR,
+            markeredgewidth=1.2,
+            markersize=8,
+        ),
+    ]
+
+    labels = [
+        "AM group mean +/- SEM",
+        "FM group mean +/- SEM",
+    ]
+
+    legend = ax.legend(
+        handles=handles,
+        labels=labels,
+        title="Group summary",
+        loc="center",
+        frameon=LEGEND_FRAMEON,
+        fontsize=SUMMARY_LEGEND_FONT_SIZE,
+        title_fontsize=LEGEND_TITLE_FONT_SIZE,
+        handlelength=1.2,
+        handletextpad=0.7,
+        labelspacing=0.7,
+    )
+
+    if legend.get_title() is not None:
+        legend.get_title().set_fontweight("bold")
+
+    name = (
+        f"LEGEND_paired_AM_FM_summary_"
+        f"{metric_file_label}_handgroup-{safe_label(hand_group)}"
+    )
+
+    for ext in LEGEND_FORMATS:
+        path = os.path.join(OUT_DIR, f"{name}.{ext}")
+        fig.savefig(path, dpi=LEGEND_DPI, bbox_inches="tight", transparent=True)
+        print("Wrote:", path)
+
+    plt.close(fig)
+
+
+def save_paired_participant_id_legend(
+    participant_ids,
+    participant_colors,
+    metric_file_label,
+    hand_group,
+):
+    fig = plt.figure(figsize=(PARTICIPANT_LEGEND_WIDTH_IN, PARTICIPANT_LEGEND_HEIGHT_IN))
+    ax = fig.add_subplot(111)
+    ax.axis("off")
+
+    handles = []
+    labels = []
+
+    for participant_id in participant_ids:
+        color = participant_colors[participant_id]
+
+        line_color = mcolors.to_rgba(color, PARTICIPANT_LINE_ALPHA)
+        marker_face = mcolors.to_rgba(color, PARTICIPANT_POINT_ALPHA)
+        marker_edge = mcolors.to_rgba(
+            PARTICIPANT_POINT_EDGE_COLOR,
+            PARTICIPANT_POINT_ALPHA,
+        )
+
+        handles.append(
+            Line2D(
+                [0], [0],
+                color=line_color,
+                linewidth=PARTICIPANT_LINE_WIDTH,
+                marker="o",
+                markerfacecolor=marker_face,
+                markeredgecolor=marker_edge,
+                markeredgewidth=PARTICIPANT_POINT_EDGE_WIDTH,
+                markersize=8,
+            )
+        )
+        labels.append(str(participant_id))
+
+    legend = ax.legend(
+        handles=handles,
+        labels=labels,
+        title="Participant ID",
+        loc="center",
+        frameon=LEGEND_FRAMEON,
+        fontsize=PARTICIPANT_LEGEND_FONT_SIZE,
+        title_fontsize=LEGEND_TITLE_FONT_SIZE,
+        ncol=PARTICIPANT_LEGEND_NCOL,
+        handlelength=1.8,
+        handletextpad=0.7,
+        columnspacing=1.0,
+        labelspacing=0.7,
+    )
+
+    if legend.get_title() is not None:
+        legend.get_title().set_fontweight("bold")
+
+    name = (
+        f"LEGEND_paired_AM_FM_participants_"
+        f"{metric_file_label}_handgroup-{safe_label(hand_group)}"
+    )
+
+    for ext in LEGEND_FORMATS:
+        path = os.path.join(OUT_DIR, f"{name}.{ext}")
+        fig.savefig(path, dpi=LEGEND_DPI, bbox_inches="tight", transparent=True)
+        print("Wrote:", path)
+
+    plt.close(fig)
+
+
+# ======================================================
+# PLOT 1: GROUP MEAN COMPARISON
+# ======================================================
+
+def plot_group_mean_comparison(df, metric_key):
+    spec = get_metric_spec(metric_key)
+    value_col = spec["column"]
+
+    stats = group_waveform_stats(df, value_col)
+
+    for hand_group, sub in stats.groupby("analysis_hand_group"):
+        sub = sub.copy()
+
+        freqs = ordered_freqs(sub)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        fig, ax = plt.subplots(figsize=(8.4, 5.4))
+
+        for waveform, g in sub.groupby("waveform_type"):
+            g = g.copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.errorbar(
+                g["_x"],
+                g["mean_value"],
+                yerr=g["sem_value"],
+                marker=waveform_marker(waveform),
+                linestyle="-",
+                linewidth=GROUP_LINE_WIDTH,
+                markersize=GROUP_MARKER_SIZE,
+                capsize=GROUP_CAP_SIZE,
+                capthick=GROUP_CAP_THICKNESS,
+                elinewidth=GROUP_ERRORBAR_LINEWIDTH,
+                color=waveform_color(waveform),
+                label=str(waveform),
+                zorder=10,
+            )
+
+        reference = spec["reference_line"]
+        if reference is not None:
+            ax.axhline(reference, linestyle="--", linewidth=1, color="gray", alpha=0.7)
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency", fontsize=40)
+        ax.set_ylabel(spec["ylabel"], fontsize=40)
+        ax.set_title(f"{spec['title_label'].capitalize()} across frequency by waveform")
+        ax.set_ylim(bottom=0)
+        apply_common_axes_format(ax)
+
+        ax.legend(title="Waveform", frameon=False, loc="upper right")
+
+        save_fig(
+            fig,
+            f"group_mean_waveform_comparison_{spec['file_label']}_handgroup-{safe_label(hand_group)}",
+        )
+        plt.close(fig)
+
+
+# ======================================================
+# PLOT 2: PAIRED AM-FM PARTICIPANT PLOT
+# ======================================================
+
+def plot_paired_waveform_by_frequency(df, metric_key):
+    spec = get_metric_spec(metric_key)
+    value_col = spec["column"]
+
+    plot_df = df.copy()
+
+    if REQUIRE_COMPLETE_PAIRS_FOR_PAIRED_PLOT:
+        plot_df = keep_only_complete_pairs(plot_df, value_col)
+
+    if len(plot_df) == 0:
+        print(f"Skipping paired plot for {metric_key}: no data.")
+        return
+
+    for hand_group, sub in plot_df.groupby("analysis_hand_group"):
+        sub = sub.copy()
+
+        freqs = ordered_freqs(sub)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        stats = group_waveform_stats(sub, value_col)
+
+        fig, ax = plt.subplots(figsize=(10.6, 5.9))
+
+        participant_ids = sorted(sub["participant_id"].astype(str).unique())
+        jitter_map = make_participant_jitter_map(participant_ids)
+        participant_colors = make_participant_color_map(participant_ids)
+
+        for freq in freqs:
+            freq_sub = sub[sub["plot_freq_hz"].round().astype(int).eq(freq)].copy()
+
+            pivot = (
+                freq_sub.pivot_table(
+                    index="participant_id",
+                    columns="waveform_type",
+                    values=value_col,
+                    aggfunc="mean",
+                )
+            )
+
+            if "AM" not in pivot.columns or "FM" not in pivot.columns:
+                continue
+
+            pivot = pivot.dropna(subset=["AM", "FM"])
+
+            for participant_id, row in pivot.iterrows():
+                pid = str(participant_id)
+                jitter = jitter_map.get(pid, 0.0)
+
+                x_am = xpos[freq] + waveform_offset("AM") + jitter
+                x_fm = xpos[freq] + waveform_offset("FM") + jitter
+
+                if PAIRED_PLOT_COLOR_POINTS_BY_PARTICIPANT:
+                    line_color = participant_colors.get(pid, "0.55")
+                else:
+                    line_color = "0.55"
+
+                ax.plot(
+                    [x_am, x_fm],
+                    [row["AM"], row["FM"]],
+                    color=line_color,
+                    alpha=PARTICIPANT_LINE_ALPHA,
+                    linewidth=PARTICIPANT_LINE_WIDTH,
+                    zorder=1,
+                )
+
+        for waveform in WAVEFORMS:
+            wf_sub = sub[sub["waveform_type"].eq(waveform)].copy()
+
+            for _, r in wf_sub.iterrows():
+                freq = int(round(float(r["plot_freq_hz"])))
+
+                if freq not in xpos:
+                    continue
+
+                pid = str(r["participant_id"])
+                jitter = jitter_map.get(pid, 0.0)
+
+                if PAIRED_PLOT_COLOR_POINTS_BY_PARTICIPANT:
+                    point_color = participant_colors.get(pid, "gray")
+                else:
+                    point_color = waveform_color(waveform)
+
+                ax.scatter(
+                    xpos[freq] + waveform_offset(waveform) + jitter,
+                    r[value_col],
+                    s=PARTICIPANT_POINT_SIZE,
+                    alpha=PARTICIPANT_POINT_ALPHA,
+                    color=point_color,
+                    marker=waveform_marker(waveform),
+                    edgecolors=PARTICIPANT_POINT_EDGE_COLOR,
+                    linewidths=PARTICIPANT_POINT_EDGE_WIDTH,
+                    zorder=3,
+                )
+
+        for waveform in WAVEFORMS:
+            g = stats[stats["waveform_type"].eq(waveform)].copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.errorbar(
+                g["_x"] + waveform_offset(waveform),
+                g["mean_value"],
+                yerr=g["sem_value"],
+                marker=waveform_marker(waveform),
+                linestyle="none",
+                linewidth=GROUP_POINT_LINEWIDTH,
+                markersize=GROUP_MARKER_SIZE,
+                capsize=GROUP_CAP_SIZE,
+                capthick=GROUP_CAP_THICKNESS,
+                elinewidth=GROUP_ERRORBAR_LINEWIDTH,
+                color=GROUP_ERRORBAR_COLOR,
+                ecolor=GROUP_ERRORBAR_COLOR,
+                markerfacecolor=GROUP_POINT_COLOR,
+                markeredgecolor=GROUP_POINT_EDGE_COLOR,
+                label="_nolegend_",
+                zorder=20,
+            )
+
+        reference = spec["reference_line"]
+        if reference is not None:
+            ax.axhline(reference, linestyle="--", linewidth=1, color="gray", alpha=0.7)
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency (kHz)", fontsize=20)
+        ax.set_ylabel(spec["ylabel"], fontsize=14)
+        #ax.set_title(f"Paired AM-FM comparison: {spec['title_label']}")
+        ax.set_ylim(bottom=0)
+        apply_common_axes_format(ax)
+
+        if SAVE_PAIRED_LEGENDS_SEPARATELY:
+            save_paired_group_summary_legend(
+                metric_file_label=spec["file_label"],
+                hand_group=hand_group,
+            )
+
+            if PAIRED_PLOT_COLOR_POINTS_BY_PARTICIPANT:
+                save_paired_participant_id_legend(
+                    participant_ids=participant_ids,
+                    participant_colors=participant_colors,
+                    metric_file_label=spec["file_label"],
+                    hand_group=hand_group,
+                )
+
+        save_fig(
+            fig,
+            f"paired_AM_FM_by_frequency_{spec['file_label']}_handgroup-{safe_label(hand_group)}",
+        )
+        plt.close(fig)
+
+
+# ======================================================
+# PLOT 3: AM - FM DIFFERENCE PLOT
+# ======================================================
+
+def plot_waveform_difference(df, metric_key):
+    spec = get_metric_spec(metric_key)
+    value_col = spec["column"]
+
+    diff = make_difference_table(df, value_col)
+
+    if len(diff) == 0:
+        print(f"Skipping difference plot for {metric_key}: no paired AM/FM rows.")
+        return
+
+    for hand_group, sub in diff.groupby("analysis_hand_group"):
+        sub = sub.copy()
+
+        freqs = ordered_freqs(sub)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        fig, ax = plt.subplots(figsize=(8.8, 5.4))
+
+        participant_ids = sorted(sub["participant_id"].astype(str).unique())
+        participant_colors = make_participant_color_map(participant_ids)
+
+        for participant_id, g in sub.groupby("participant_id"):
+            g = g.copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.plot(
+                g["_x"],
+                g["AM_minus_FM"],
+                marker="o",
+                linewidth=1.2,
+                markersize=4.5,
+                alpha=0.55,
+                color=participant_colors.get(str(participant_id), "gray"),
+                label=str(participant_id),
+                zorder=3,
+            )
+
+        group = (
+            sub.groupby(["plot_freq_hz", "plot_freq_khz"], as_index=False)
+            .agg(
+                n_participants=("participant_id", "nunique"),
+                mean_diff=("AM_minus_FM", "mean"),
+                sd_diff=("AM_minus_FM", "std"),
+                median_diff=("AM_minus_FM", "median"),
+            )
+        )
+
+        group["sd_diff"] = group["sd_diff"].fillna(0.0)
+        group["sem_diff"] = group["sd_diff"] / np.sqrt(group["n_participants"])
+        group["sem_diff"] = group["sem_diff"].fillna(0.0)
+
+        group["_x"] = group["plot_freq_hz"].round().astype(int).map(xpos)
+        group = group.dropna(subset=["_x"]).sort_values("_x")
+
+        ax.errorbar(
+            group["_x"],
+            group["mean_diff"],
+            yerr=group["sem_diff"],
+            marker="o",
+            linestyle="-",
+            linewidth=GROUP_LINE_WIDTH,
+            markersize=GROUP_MARKER_SIZE,
+            capsize=GROUP_CAP_SIZE,
+            capthick=GROUP_CAP_THICKNESS,
+            elinewidth=GROUP_ERRORBAR_LINEWIDTH,
+            color=GROUP_ERRORBAR_COLOR,
+            markerfacecolor=GROUP_POINT_COLOR,
+            markeredgecolor=GROUP_POINT_EDGE_COLOR,
+            label="Group mean +/- SEM",
+            zorder=20,
+        )
+
+        ax.axhline(0, linestyle="--", linewidth=1.2, color="black", alpha=0.65)
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency")
+        ax.set_ylabel(spec["difference_ylabel"])
+        ax.set_title(f"Waveform difference across frequency: {spec['title_label']}")
+        apply_common_axes_format(ax)
+
+        ax.legend(
+            title="Participant",
+            bbox_to_anchor=(1.02, 1),
+            loc="upper left",
+            frameon=False,
+            fontsize=8,
+        )
+
+        save_fig(
+            fig,
+            f"AM_minus_FM_difference_{spec['file_label']}_handgroup-{safe_label(hand_group)}",
+        )
+        plt.close(fig)
+
+        out_path = os.path.join(
+            OUT_DIR,
+            f"AM_minus_FM_difference_values_{spec['file_label']}_handgroup-{safe_label(hand_group)}.csv",
+        )
+        sub.to_csv(out_path, index=False)
+        print("Wrote:", out_path)
+
+
+# ======================================================
+# PLOT 4: PARTICIPANT TRAJECTORIES WITH AM AND FM
+# ======================================================
+
+def plot_participant_trajectories_am_fm(df, metric_key):
+    spec = get_metric_spec(metric_key)
+    value_col = spec["column"]
+
+    for hand_group, sub in df.groupby("analysis_hand_group"):
+        sub = sub.copy()
+
+        freqs = ordered_freqs(sub)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        participant_ids = sorted(sub["participant_id"].astype(str).unique())
+        participant_colors = make_participant_color_map(participant_ids)
+
+        stats = group_waveform_stats(sub, value_col)
+
+        fig, ax = plt.subplots(figsize=(9.4, 5.8))
+
+        for participant_id, g_part in sub.groupby("participant_id"):
+            color = participant_colors.get(str(participant_id), "gray")
+
+            for waveform in WAVEFORMS:
+                g = g_part[g_part["waveform_type"].eq(waveform)].copy()
+
+                if len(g) == 0:
+                    continue
+
+                g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+                g = g.dropna(subset=["_x"]).sort_values("_x")
+
+                linestyle = "-" if waveform == "AM" else "--"
+
+                ax.plot(
+                    g["_x"],
+                    g[value_col],
+                    marker=waveform_marker(waveform),
+                    linestyle=linestyle,
+                    linewidth=1.1,
+                    markersize=4,
+                    alpha=0.45,
+                    color=color,
+                    zorder=2,
+                )
+
+        for waveform in WAVEFORMS:
+            g = stats[stats["waveform_type"].eq(waveform)].copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            linestyle = "-" if waveform == "AM" else "--"
+
+            ax.errorbar(
+                g["_x"],
+                g["mean_value"],
+                yerr=g["sem_value"],
+                marker=waveform_marker(waveform),
+                linestyle=linestyle,
+                linewidth=GROUP_LINE_WIDTH,
+                markersize=GROUP_MARKER_SIZE,
+                capsize=GROUP_CAP_SIZE,
+                capthick=GROUP_CAP_THICKNESS,
+                elinewidth=GROUP_ERRORBAR_LINEWIDTH,
+                color=waveform_color(waveform),
+                label=f"{waveform} group mean +/- SEM",
+                zorder=20,
+            )
+
+        reference = spec["reference_line"]
+        if reference is not None:
+            ax.axhline(reference, linestyle="--", linewidth=1, color="gray", alpha=0.7)
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency")
+        ax.set_ylabel(spec["ylabel"])
+        ax.set_title(f"Participant trajectories with AM and FM: {spec['title_label']}")
+        ax.set_ylim(bottom=0)
+        apply_common_axes_format(ax)
+
+        ax.legend(frameon=False, bbox_to_anchor=(1.02, 1), loc="upper left")
+
+        save_fig(
+            fig,
+            f"participant_trajectories_AM_FM_{spec['file_label']}_handgroup-{safe_label(hand_group)}",
+        )
+        plt.close(fig)
+
+
+# ======================================================
+# MAIN
+# ======================================================
+
+def main():
+    df = load_subject_frequency_table()
+
+    print("\nLoaded participant-level summary:")
+    print(" ", SUBJECT_FREQ_CSV)
+
+    print("\nRows included after participant-ID correction:", len(df))
+    print(
+        df[
+            [
+                "participant_id",
+                "canonical_subject",
+                "subject_original",
+                "waveform_type",
+                "analysis_hand_group",
+                "plot_freq_hz",
+                "mean_area",
+                "area_percent_of_participant_global_mean",
+                "area_percent_of_participant_mean",
+            ]
+        ]
+        .sort_values(
+            [
+                "participant_id",
+                "waveform_type",
+                "analysis_hand_group",
+                "plot_freq_hz",
+            ]
+        )
+        .to_string(index=False)
+    )
+
+    included_path = os.path.join(OUT_DIR, "included_participant_frequency_rows.csv")
+    df.to_csv(included_path, index=False)
+    print("\nWrote:", included_path)
+
+    participants = sorted(df["participant_id"].astype(str).unique())
+
+    print("\nParticipants included:")
+    print(", ".join(participants))
+    print("N participants:", len(participants))
+
+    for metric_key in METRICS_TO_PLOT:
+        if not check_metric_available(df, metric_key):
+            continue
+
+        spec = get_metric_spec(metric_key)
+        value_col = spec["column"]
+
+        print_pairing_check(df, value_col, metric_key)
+
+        print("\nMaking plots for metric:", metric_key)
+
+        if MAKE_GROUP_MEAN_COMPARISON:
+            plot_group_mean_comparison(df, metric_key)
+
+        if MAKE_PAIRED_WAVEFORM_PLOTS:
+            plot_paired_waveform_by_frequency(df, metric_key)
+
+        if MAKE_WAVEFORM_DIFFERENCE_PLOTS:
+            plot_waveform_difference(df, metric_key)
+
+        if MAKE_PARTICIPANT_TRAJECTORY_PLOTS:
+            plot_participant_trajectories_am_fm(df, metric_key)
+
+    print("\nDONE.")
+    print("Output folder:")
+    print(" ", OUT_DIR)
+
+
+if __name__ == "__main__":
+    main()
