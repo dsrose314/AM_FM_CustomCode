@@ -1,0 +1,565 @@
+import os
+import re
+import csv
+import glob
+import json
+from dataclasses import dataclass
+from typing import List, Tuple
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import fitz  # pymupdf
+
+print("🔥 AnnotatePolygonsLandmarksHandedness_SMOOTH_META.py LOADED 🔥")
+
+# ======================================================
+# USER SETTINGS
+# ======================================================
+#DATA_DIR = r"C:\Users\rose\Documents\Scripts\AM FM HandMaps\Alena_S_Hand_Maps"  # <-- CHANGE THIS
+#OUT_CSV = os.path.join(DATA_DIR, "annotations_polys_landmarks_handedness.csv")
+
+# Folder you want to SEARCH (set this participant/session folder each run)
+SEARCH_DIR = r"C:\Users\rose\Documents\Scripts\AM FM HandMaps\Veronika Hand Maps"
+
+# Folder you want to SAVE the master CSV into (constant across all runs)
+OUTPUT_DIR = r"C:\Users\rose\Documents\Scripts\AM FM HandMaps"
+OUT_CSV = os.path.join(OUTPUT_DIR, "annotations_polys_landmarks_handedness.csv")
+
+START_FRESH = False
+SKIP_ANNOTATED = False
+
+PDF_ZOOM = 2.0
+
+INPUT_PATTERNS = [
+    os.path.join(SEARCH_DIR, "**", "*.pdf"),
+    os.path.join(SEARCH_DIR, "**", "*.PDF"),
+    os.path.join(SEARCH_DIR, "**", "*.png"),
+    os.path.join(SEARCH_DIR, "**", "*.PNG"),
+    os.path.join(SEARCH_DIR, "**", "*.jpg"),
+    os.path.join(SEARCH_DIR, "**", "*.JPG"),
+    os.path.join(SEARCH_DIR, "**", "*.jpeg"),
+    os.path.join(SEARCH_DIR, "**", "*.JPEG"),
+]
+
+# Visual settings (smaller points)
+POLY_POINT_SIZE = 10      # polygon click dots (scatter 's' is area!)
+LM_POINT_SIZE = 22        # landmark dots
+LINE_WIDTH = 2
+MIN_POLY_POINTS = 3
+
+# Landmarks
+LANDMARK_NAMES = ["wrist_center", "middle_fingertip", "thumb_tip"]
+LANDMARK_COUNT = len(LANDMARK_NAMES)
+
+AUTO_GUESS_HANDEDNESS_FROM_FILENAME = True
+
+# Smoothing preview (display only; saved polygon remains raw clicks)
+SMOOTH_PREVIEW = True
+SMOOTH_ITERS_PREVIEW = 3  # 2–4 typical
+
+
+# ======================================================
+# SMOOTHING: Chaikin corner-cutting for CLOSED polygon
+# ======================================================
+def chaikin_smooth_closed(poly_xy, n_iters=3):
+    """
+    Chaikin corner-cutting for a CLOSED polygon.
+    poly_xy: (N,2)
+    returns: (M,2) smoothed polygon
+    """
+    p = np.asarray(poly_xy, dtype=np.float32)
+    if p.shape[0] < 3:
+        return p
+
+    for _ in range(int(n_iters)):
+        new_pts = []
+        for i in range(len(p)):
+            p0 = p[i]
+            p1 = p[(i + 1) % len(p)]
+            q = 0.75 * p0 + 0.25 * p1
+            r = 0.25 * p0 + 0.75 * p1
+            new_pts.extend([q, r])
+        p = np.array(new_pts, dtype=np.float32)
+    return p
+
+
+# ======================================================
+# File utilities
+# ======================================================
+@dataclass(frozen=True)
+class Item:
+    path: str
+    page_index: int = 0
+
+
+def list_items(patterns: List[str]) -> List[Item]:
+    files = []
+    for pat in patterns:
+        files.extend(glob.glob(pat, recursive=True))
+    files = sorted(set(files))
+    return [Item(os.path.abspath(f), 0) for f in files]
+
+
+def render_item(path: str, page_index: int, zoom: float) -> np.ndarray:
+    """
+    Render either a PDF page or an image file into an RGB uint8 array.
+    """
+    ext = os.path.splitext(path)[1].lower()
+
+    if ext == ".pdf":
+        doc = fitz.open(path)
+        page = doc.load_page(page_index)
+        mat = fitz.Matrix(zoom, zoom)
+        pix = page.get_pixmap(matrix=mat, alpha=False)
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+        doc.close()
+        return img
+
+    # image files (png/jpg/...)
+    img = plt.imread(path)
+
+    # Matplotlib may return float [0..1] or uint8; normalize to uint8 RGB
+    if img.dtype != np.uint8:
+        img = (img * 255).clip(0, 255).astype(np.uint8)
+
+    if img.ndim == 2:  # grayscale -> RGB
+        img = np.stack([img, img, img], axis=-1)
+
+    if img.shape[2] == 4:  # RGBA -> RGB
+        img = img[:, :, :3]
+
+    return img
+
+
+def parse_base_condition(path: str) -> Tuple[str, str]:
+    """
+    Backward-compatible condition parsing from the original script.
+    """
+    base = os.path.splitext(os.path.basename(path))[0]
+    s = base.replace("-", "_").replace(" ", "_")
+
+    cond = ""
+    if re.search(r"\bam\b", s, re.IGNORECASE):
+        cond = "AM"
+    elif re.search(r"\bsquare\b", s, re.IGNORECASE):
+        cond = "Square"
+    elif re.search(r"template", s, re.IGNORECASE):
+        cond = "TEMPLATE"
+
+    return base, cond
+
+
+def parse_experiment_fields(path: str) -> dict:
+    """
+    Parse metadata from filename so you can filter later.
+
+    Example filename:
+      sub-Veronika_AM_Sensory_trial-001_AM_freq-2000Hz_mod-1Hz
+
+    Returns strings for easy CSV writing.
+    """
+    base = os.path.splitext(os.path.basename(path))[0]
+    s = base.replace(" ", "_")  # keep "-" because your tokens use it
+
+    out = {
+        "subject": "",
+        "waveform_type": "",
+        "trial_number": "",
+        "freq_hz": "",
+        "mod_hz": "",
+    }
+
+    # subject: sub-<name> or sub_<name>
+    m = re.search(r"(?:^|[_-])sub[-_]?([^_-]+)", s, flags=re.IGNORECASE)
+    if m:
+        out["subject"] = m.group(1)
+
+    # waveform type token: AM or FM as standalone token between separators
+    toks = re.findall(r"(?:^|[_-])(AM|FM)(?:[_-]|$)", s, flags=re.IGNORECASE)
+    if toks:
+        out["waveform_type"] = toks[0].upper()
+
+    # trial number: trial-001 / trial_12 / trial12
+    m = re.search(r"(?:^|[_-])trial[-_]?(\d+)", s, flags=re.IGNORECASE)
+    if m:
+        out["trial_number"] = m.group(1)
+
+    # carrier freq: freq-2000Hz / freq_2000hz
+    m = re.search(r"(?:^|[_-])freq[-_]?(\d+(?:\.\d+)?)\s*hz", s, flags=re.IGNORECASE)
+    if m:
+        out["freq_hz"] = m.group(1)
+
+    # modulation freq (optional): mod-1Hz / mod_1hz
+    m = re.search(r"(?:^|[_-])mod[-_]?(\d+(?:\.\d+)?)\s*hz", s, flags=re.IGNORECASE)
+    if m:
+        out["mod_hz"] = m.group(1)
+
+    return out
+
+
+def guess_handedness_from_name(path: str) -> str:
+    if not AUTO_GUESS_HANDEDNESS_FROM_FILENAME:
+        return "L"
+    name = os.path.basename(path).lower()
+    if re.search(r"(\bleft\b|_l_|-l-|^l_|_l$)", name):
+        return "L"
+    if re.search(r"(\bright\b|_r_|-r-|^r_|_r$)", name):
+        return "R"
+    return "L"
+
+
+def ensure_csv_header(csv_path: str, fieldnames: List[str]) -> None:
+    if os.path.exists(csv_path):
+        return
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+
+
+def load_annotated_files(csv_path: str) -> set:
+    """
+    SKIP_ANNOTATED behavior: considers a file "done" only if it has both meta and landmarks.
+    (Polygons can be 0..N.)
+    """
+    if not os.path.exists(csv_path):
+        return set()
+    df = pd.read_csv(csv_path)
+    if "file" not in df.columns or "kind" not in df.columns:
+        return set()
+    out = set()
+    for fpath, g in df.groupby("file"):
+        kinds = set(map(str, g["kind"].tolist()))
+        if "meta" in kinds and "landmarks" in kinds:
+            out.add(os.path.abspath(str(fpath)))
+    return out
+
+
+# ======================================================
+# Interactive annotator
+# ======================================================
+class Annotator:
+    """
+    Stages:
+      0) META: choose handedness (1=Left, 2=Right)
+      1) LANDMARKS: click 3 landmarks in order
+      2) POLYGONS: draw 0..N regions
+
+    Controls:
+      META:
+        1=Left hand, 2=Right hand, n=confirm, q=quit
+
+      LANDMARKS:
+        Left click place next landmark
+        u=undo last, x=clear all, n=confirm (only if 3), q=quit
+
+      POLYGONS:
+        Left click add point
+        Right click or Enter close polygon
+        u=undo last point, x=clear current, d=delete last saved
+        n=next image, q=quit
+        (1/2 still works here to correct handedness)
+
+      Smoothing preview toggle:
+        s = toggle smooth preview on/off (display only)
+    """
+
+    def __init__(self, img: np.ndarray, title: str, handedness_default: str):
+        self.img = img
+        self.title = title
+        self.stage = 0
+
+        self.handedness = handedness_default
+        self.landmarks: List[Tuple[float, float]] = []
+        self.current: List[Tuple[float, float]] = []
+        self.regions: List[List[Tuple[float, float]]] = []
+
+        self.quit_all = False
+        self.smooth_preview = bool(SMOOTH_PREVIEW)
+
+        self.fig, self.ax = plt.subplots()
+        self.ax.imshow(self.img)
+        self.ax.axis("off")
+        self.text = self.ax.set_title("", fontsize=10)
+
+        self.lm_scatter = self.ax.scatter([], [], s=LM_POINT_SIZE)
+        (self.poly_line,) = self.ax.plot([], [], "-", linewidth=LINE_WIDTH)
+        self.poly_scatter = self.ax.scatter([], [], s=POLY_POINT_SIZE)
+
+        self.saved_lines = []
+
+        self.fig.canvas.mpl_connect("button_press_event", self.on_click)
+        self.fig.canvas.mpl_connect("key_press_event", self.on_key)
+
+        self._redraw()
+
+    def _stage_name(self):
+        return ["META", "LANDMARKS", "POLYGONS"][self.stage]
+
+    def _update_title(self):
+        header = f"{self.title} | Stage: {self._stage_name()} | Hand: {self.handedness}"
+        if self.stage == 0:
+            msg = "\nMETA: 1=Left  2=Right  n=confirm  q=quit"
+        elif self.stage == 1:
+            idx = len(self.landmarks)
+            if idx < LANDMARK_COUNT:
+                prompt = f"Click '{LANDMARK_NAMES[idx]}' ({idx+1}/{LANDMARK_COUNT})"
+            else:
+                prompt = "All landmarks placed. Press n to confirm."
+            msg = f"\nLANDMARKS: {prompt}\nKeys: u=undo  x=clear  n=confirm  q=quit"
+        else:
+            sp = "ON" if self.smooth_preview else "OFF"
+            msg = (
+                "\nPOLYGONS: Left add | Right/Enter close"
+                "\nKeys: u=undo  x=clear  d=delete last  n=next  q=quit"
+                "\n(Press 1/2 anytime to change handedness.)"
+                f"\nSmoothing preview: s=toggle (currently {sp})"
+            )
+        self.text.set_text(header + msg)
+
+    def _redraw(self):
+        # landmarks
+        if self.landmarks:
+            lm = np.array(self.landmarks, dtype=float)
+            self.lm_scatter.set_offsets(lm)
+        else:
+            self.lm_scatter.set_offsets(np.empty((0, 2)))
+
+        # current polygon
+        if self.current:
+            cur = np.array(self.current, dtype=np.float32)
+            self.poly_scatter.set_offsets(cur)
+
+            if self.smooth_preview and len(self.current) >= 3:
+                sm = chaikin_smooth_closed(cur, n_iters=SMOOTH_ITERS_PREVIEW)
+                xs = sm[:, 0].tolist() + [sm[0, 0]]
+                ys = sm[:, 1].tolist() + [sm[0, 1]]
+                self.poly_line.set_data(xs, ys)
+            else:
+                xs = [p[0] for p in self.current]
+                ys = [p[1] for p in self.current]
+                self.poly_line.set_data(xs, ys)
+        else:
+            self.poly_line.set_data([], [])
+            self.poly_scatter.set_offsets(np.empty((0, 2)))
+
+        # saved region outlines (always draw SMOOTH preview outlines for nicer feedback,
+        # but we still save raw clicks to CSV)
+        for ln in self.saved_lines:
+            ln.remove()
+        self.saved_lines = []
+
+        for region in self.regions:
+            if len(region) >= MIN_POLY_POINTS:
+                pts = np.array(region, dtype=np.float32)
+                pts_draw = pts
+                if self.smooth_preview:
+                    pts_draw = chaikin_smooth_closed(pts, n_iters=SMOOTH_ITERS_PREVIEW)
+                xs = pts_draw[:, 0].tolist() + [pts_draw[0, 0]]
+                ys = pts_draw[:, 1].tolist() + [pts_draw[0, 1]]
+                (ln,) = self.ax.plot(xs, ys, "-", linewidth=1, alpha=0.7)
+                self.saved_lines.append(ln)
+
+        self._update_title()
+        self.fig.canvas.draw_idle()
+
+    def _close_current_polygon(self):
+        if len(self.current) >= MIN_POLY_POINTS:
+            self.regions.append(self.current.copy())  # RAW clicks saved
+        self.current.clear()
+        self._redraw()
+
+    def on_click(self, event):
+        if event.inaxes != self.ax or event.xdata is None or event.ydata is None:
+            return
+        x, y = float(event.xdata), float(event.ydata)
+
+        if self.stage == 1:
+            if event.button == 1 and len(self.landmarks) < LANDMARK_COUNT:
+                self.landmarks.append((x, y))
+                self._redraw()
+            return
+
+        if self.stage == 2:
+            if event.button == 1:
+                self.current.append((x, y))
+                self._redraw()
+            elif event.button == 3:
+                self._close_current_polygon()
+
+    def on_key(self, event):
+        k = (event.key or "").lower()
+
+        # handedness keys (SAFE)
+        if k == "1":
+            self.handedness = "L"
+            self._redraw()
+            return
+        if k == "2":
+            self.handedness = "R"
+            self._redraw()
+            return
+
+        # smoothing toggle (polygon stage only)
+        if k == "s" and self.stage == 2:
+            self.smooth_preview = not self.smooth_preview
+            self._redraw()
+            return
+
+        if self.stage == 0:
+            if k == "n":
+                self.stage = 1
+                self._redraw()
+            elif k == "q":
+                self.quit_all = True
+                plt.close(self.fig)
+            return
+
+        if self.stage == 1:
+            if k == "u" and self.landmarks:
+                self.landmarks.pop()
+                self._redraw()
+            elif k == "x":
+                self.landmarks.clear()
+                self._redraw()
+            elif k == "n":
+                if len(self.landmarks) == LANDMARK_COUNT:
+                    self.stage = 2
+                    self._redraw()
+                else:
+                    print(f"⚠ Need {LANDMARK_COUNT} landmarks before continuing.")
+            elif k == "q":
+                self.quit_all = True
+                plt.close(self.fig)
+            return
+
+        # stage 2 polygons
+        if k == "enter":
+            self._close_current_polygon()
+        elif k == "u" and self.current:
+            self.current.pop()
+            self._redraw()
+        elif k == "x":
+            self.current.clear()
+            self._redraw()
+        elif k == "d" and self.regions:
+            self.regions.pop()
+            self._redraw()
+        elif k == "n":
+            self._close_current_polygon()
+            plt.close(self.fig)
+        elif k == "q":
+            self.quit_all = True
+            plt.close(self.fig)
+
+    def run(self):
+        plt.show()
+        return self.handedness, self.landmarks, self.regions, self.quit_all
+
+
+# ======================================================
+# MAIN
+# ======================================================
+def main():
+    print("SEARCH_DIR:", SEARCH_DIR)
+    print("Patterns:", INPUT_PATTERNS)
+
+    items = list_items(INPUT_PATTERNS)
+    print("Found files:", len(items))
+    if not items:
+        print("❌ No files found. Check DATA_DIR / INPUT_PATTERNS.")
+        return
+
+    if START_FRESH and os.path.exists(OUT_CSV):
+        os.remove(OUT_CSV)
+        print("🧹 Deleted existing CSV for fresh start:", OUT_CSV)
+
+    fieldnames = [
+        "file", "page_index", "kind",
+        "handedness",
+        "region_index", "polygon",
+        "landmarks_json",
+        "base", "condition",
+        # New experiment metadata:
+        "subject", "waveform_type", "trial_number", "freq_hz", "mod_hz",
+    ]
+    ensure_csv_header(OUT_CSV, fieldnames)
+
+    annotated_files = load_annotated_files(OUT_CSV) if SKIP_ANNOTATED else set()
+
+    saved_meta = 0
+    saved_landmarks = 0
+    saved_polys = 0
+
+    for i, item in enumerate(items, start=1):
+        if SKIP_ANNOTATED and item.path in annotated_files:
+            continue
+
+        base, cond = parse_base_condition(item.path)
+        exp_meta = parse_experiment_fields(item.path)
+        handed_guess = guess_handedness_from_name(item.path)
+
+        img = render_item(item.path, item.page_index, PDF_ZOOM)
+        title = f"[{i}/{len(items)}] {os.path.basename(item.path)}"
+
+        annot = Annotator(img, title, handed_guess)
+        handedness, landmarks, regions, quit_all = annot.run()
+
+        if quit_all:
+            break
+
+        with open(OUT_CSV, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=fieldnames)
+
+            # meta
+            w.writerow({
+                "file": item.path, "page_index": 0, "kind": "meta",
+                "handedness": handedness,
+                "region_index": "", "polygon": "", "landmarks_json": "",
+                "base": base, "condition": cond,
+                **exp_meta,
+            })
+            saved_meta += 1
+
+            # landmarks
+            if len(landmarks) == LANDMARK_COUNT:
+                w.writerow({
+                    "file": item.path, "page_index": 0, "kind": "landmarks",
+                    "handedness": handedness,
+                    "region_index": "", "polygon": "",
+                    "landmarks_json": json.dumps(landmarks),
+                    "base": base, "condition": cond,
+                    **exp_meta,
+                })
+                saved_landmarks += 1
+            else:
+                print(
+                    f"⚠ Landmarks NOT saved for {os.path.basename(item.path)} "
+                    f"(got {len(landmarks)}/{LANDMARK_COUNT})."
+                )
+
+            # polygons (RAW vertices)
+            for region_index, region in enumerate(regions):
+                w.writerow({
+                    "file": item.path, "page_index": 0, "kind": "polygon",
+                    "handedness": handedness,
+                    "region_index": region_index,
+                    "polygon": json.dumps(region),
+                    "landmarks_json": "",
+                    "base": base, "condition": cond,
+                    **exp_meta,
+                })
+                saved_polys += 1
+
+        print(f"  ✔ Saved: hand={handedness} | landmarks={len(landmarks)==LANDMARK_COUNT} | polys={len(regions)}")
+
+    print("\nDONE.")
+    print("Meta rows saved:", saved_meta)
+    print("Landmark rows saved:", saved_landmarks)
+    print("Polygon regions saved:", saved_polys)
+    print("CSV:", OUT_CSV)
+
+
+if __name__ == "__main__":
+    main()
+    print("🔥 Script finished 🔥")
