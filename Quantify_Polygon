@@ -1,0 +1,1406 @@
+import os
+import json
+import glob
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import cv2
+import fitz  # PyMuPDF
+
+
+print("Quantify_Polygon_Area_Frequency_Trends_PooledHands.py LOADED")
+
+
+# ======================================================
+# USER SETTINGS
+# ======================================================
+
+BASE_DIR = r"C:\Users\rose\Documents\Scripts\AM FM HandMaps"
+CSV_PATH = os.path.join(BASE_DIR, "annotations_polys_landmarks_handedness.csv")
+
+OUT_DIR = os.path.join(BASE_DIR, "polygon_area_frequency_trends_pooled_hands")
+PLOTS_DIR = os.path.join(OUT_DIR, "plots")
+os.makedirs(OUT_DIR, exist_ok=True)
+os.makedirs(PLOTS_DIR, exist_ok=True)
+
+MANUAL_TEMPLATE_PATHS = {
+    "L": os.path.join(BASE_DIR, "template_L.pdf"),
+    "R": os.path.join(BASE_DIR, "template_R.pdf"),
+}
+
+MANUAL_MASK_PATHS = {
+    "L": os.path.join(BASE_DIR, "mask_L.png"),
+    "R": os.path.join(BASE_DIR, "mask_R.png"),
+}
+
+USE_HAND_MASKS = False
+
+PDF_ZOOM = 2.0
+SAVE_DPI = 300
+
+# Desired plotted x-axis frequency order.
+FREQUENCY_ORDER_HZ = [1000, 2000, 4000, 6000, 8000, 12000]
+
+# FM correction for plotting only.
+# Original freq_hz is preserved in all CSV outputs.
+# FM raw: 2000, 3000, 5000... -> plot as 1000, 2000, 4000...
+DISPLAY_FREQ_OFFSET_HZ_BY_WAVEFORM = {
+    "AM": 0,
+    "FM": -1000,
+}
+
+# Optional filters. Set to None to include all.
+# These filters use the ORIGINAL freq_hz from your CSV.
+FILTER_SUBJECTS = None
+FILTER_WAVEFORMS = None
+FILTER_FREQS_HZ = None
+
+# Include both left and right hands.
+# Use ["L"] or ["R"] only if you want to restrict the analysis.
+FILTER_HANDS = None
+
+# Pool hand side for the area trend analysis.
+# The original handedness is still preserved in output CSVs.
+POOL_HANDS_FOR_AREA_ANALYSIS = True
+POOLED_HAND_LABEL = "pooled"
+
+# Participant relabeling.
+# This does NOT edit your original annotation CSV.
+ANONYMIZE_PARTICIPANTS = True
+
+# Fill this in if you need the exact previous participant mapping.
+# Otherwise, participants are assigned P001, P002, ... alphabetically by subject label.
+PARTICIPANT_ID_MAP = {
+    # "AS": "P001",
+    # "Veronika": "P002",
+}
+
+AUTO_ASSIGN_MISSING_PARTICIPANT_IDS = True
+
+# Main metric.
+AREA_COL = "aligned_union_area_px"
+
+# If using masks:
+# USE_HAND_MASKS = True
+# AREA_COL = "aligned_union_area_percent_of_hand"
+
+NORMALIZATION_MODE = "mean"
+BASELINE_FREQ_HZ = 1000
+
+MAKE_GROUP_ABSOLUTE_PLOTS = True
+MAKE_WAVEFORM_COMPARISON_PLOT = True
+MAKE_PARTICIPANT_PANEL_PLOTS = True
+MAKE_NORMALIZED_GROUP_PLOTS = True
+SHOW_REPLICATE_POINTS = True
+
+DROP_EXACT_DUPLICATE_POLYGON_ROWS = True
+WARN_DUPLICATE_META_LANDMARKS = True
+
+
+# ======================================================
+# PATH / IMAGE HELPERS
+# ======================================================
+
+def resolve_path(p):
+    if pd.isna(p):
+        return None
+
+    p = str(p).strip().strip('"').strip("'")
+    if not p:
+        return None
+
+    if os.path.exists(p):
+        return os.path.abspath(p)
+
+    candidate = os.path.join(BASE_DIR, os.path.basename(p))
+    if os.path.exists(candidate):
+        return os.path.abspath(candidate)
+
+    hits = glob.glob(os.path.join(BASE_DIR, "**", os.path.basename(p)), recursive=True)
+    if hits:
+        return os.path.abspath(sorted(hits, key=len)[0])
+
+    return None
+
+
+def render_pdf_page(pdf_path, zoom):
+    doc = fitz.open(pdf_path)
+    page = doc.load_page(0)
+    mat = fitz.Matrix(zoom, zoom)
+    pix = page.get_pixmap(matrix=mat, alpha=False)
+
+    img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+        pix.height,
+        pix.width,
+        3,
+    )
+
+    doc.close()
+    return img
+
+
+def load_mask(path, target_hw):
+    if path is None or not os.path.exists(path):
+        return None
+
+    mask = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        return None
+
+    h, w = target_hw
+    if mask.shape[:2] != (h, w):
+        mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    return (mask > 127).astype(np.uint8)
+
+
+# ======================================================
+# CSV PARSING
+# ======================================================
+
+def normalize_df(df):
+    df = df.copy()
+
+    text_cols = [
+        "file",
+        "kind",
+        "handedness",
+        "condition",
+        "subject",
+        "waveform_type",
+        "base",
+    ]
+
+    for col in text_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str).str.strip()
+
+    df["kind"] = df["kind"].astype(str).str.lower()
+    df["handedness"] = df["handedness"].astype(str).str.upper()
+
+    if "condition" in df.columns:
+        df["condition"] = df["condition"].astype(str).str.upper()
+    else:
+        df["condition"] = ""
+
+    df["waveform_type"] = df["waveform_type"].astype(str).str.upper()
+    df["freq_hz"] = pd.to_numeric(df["freq_hz"], errors="coerce")
+    df["trial_number"] = pd.to_numeric(df["trial_number"], errors="coerce")
+
+    df["resolved_file"] = df["file"].apply(resolve_path)
+
+    return df
+
+
+def parse_json_3_landmarks(s):
+    if pd.isna(s):
+        return None
+
+    s = str(s).strip()
+    if not s:
+        return None
+
+    try:
+        pts = json.loads(s)
+        arr = np.array(pts, dtype=np.float32)
+        if arr.shape == (3, 2):
+            return arr
+    except Exception:
+        pass
+
+    return None
+
+
+def parse_polygon_json(s):
+    if pd.isna(s):
+        return None
+
+    s = str(s).strip()
+    if not s:
+        return None
+
+    try:
+        pts = json.loads(s)
+        arr = np.array(pts, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[1] == 2 and len(arr) >= 3:
+            return arr
+    except Exception:
+        pass
+
+    return None
+
+
+def write_duplicate_annotation_report(df):
+    rows = []
+
+    for kind in ["meta", "landmarks"]:
+        sub = df[df["kind"].eq(kind)].copy()
+        counts = sub.groupby("resolved_file").size()
+
+        for f, n in counts[counts > 1].items():
+            rows.append({
+                "resolved_file": f,
+                "kind": kind,
+                "n_rows": int(n),
+                "warning": f"Duplicate {kind} rows found for this file",
+            })
+
+    if not rows:
+        return
+
+    out = pd.DataFrame(rows)
+    out_path = os.path.join(OUT_DIR, "duplicate_annotation_warnings.csv")
+    out.to_csv(out_path, index=False)
+
+    print("\nWARNING: duplicate meta/landmark rows found.")
+    print("This may indicate files were reannotated without deleting old rows.")
+    print("Report saved to:")
+    print(" ", out_path)
+
+
+def build_landmarks_by_file(df):
+    out = {}
+    df_lm = df[df["kind"].eq("landmarks")].copy()
+
+    for _, row in df_lm.iterrows():
+        f = row["resolved_file"]
+        if not f:
+            continue
+
+        arr = parse_json_3_landmarks(row.get("landmarks_json", ""))
+        if arr is not None:
+            out[f] = arr
+
+    return out
+
+
+def build_polys_by_file(df):
+    df_poly = df[df["kind"].eq("polygon")].copy()
+
+    if DROP_EXACT_DUPLICATE_POLYGON_ROWS:
+        before = len(df_poly)
+        df_poly = df_poly.drop_duplicates(subset=["resolved_file", "polygon"])
+        removed = before - len(df_poly)
+
+        if removed > 0:
+            print(f"Removed {removed} exact duplicate polygon rows.")
+
+    out = {}
+
+    for _, row in df_poly.iterrows():
+        f = row["resolved_file"]
+        if not f:
+            continue
+
+        arr = parse_polygon_json(row.get("polygon", ""))
+        if arr is not None:
+            out.setdefault(f, []).append(arr)
+
+    return out
+
+
+def build_file_metadata(df):
+    required = [
+        "resolved_file",
+        "file",
+        "subject",
+        "waveform_type",
+        "freq_hz",
+        "trial_number",
+        "handedness",
+        "condition",
+    ]
+
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        raise RuntimeError(f"CSV missing required columns: {missing}")
+
+    df_poly = df[df["kind"].eq("polygon")].copy()
+    df_poly = df_poly[df_poly["resolved_file"].notna()].copy()
+
+    file_meta = (
+        df_poly[required]
+        .drop_duplicates(subset=["resolved_file"])
+        .copy()
+    )
+
+    file_meta = file_meta[file_meta["condition"] != "TEMPLATE"].copy()
+
+    return file_meta
+
+
+# ======================================================
+# TEMPLATE HELPERS
+# ======================================================
+
+def find_template_paths(df):
+    out = {"L": None, "R": None}
+
+    for hand in ["L", "R"]:
+        p = MANUAL_TEMPLATE_PATHS.get(hand)
+        if p is not None:
+            rp = resolve_path(p)
+            if rp is not None:
+                out[hand] = rp
+
+    if out["L"] is not None and out["R"] is not None:
+        return out
+
+    template_rows = df[df["condition"].eq("TEMPLATE")].copy()
+
+    for hand in ["L", "R"]:
+        if out[hand] is not None:
+            continue
+
+        sub = template_rows[
+            template_rows["handedness"].eq(hand)
+            & template_rows["resolved_file"].notna()
+        ]
+
+        if len(sub):
+            out[hand] = sub.iloc[0]["resolved_file"]
+
+    for hand in ["L", "R"]:
+        if out[hand] is None:
+            hits = glob.glob(
+                os.path.join(BASE_DIR, "**", f"template_{hand}.pdf"),
+                recursive=True,
+            )
+            if hits:
+                out[hand] = os.path.abspath(hits[0])
+
+    # Only require templates for hands actually present after filtering.
+    return out
+
+
+def get_template_landmarks_from_csv(df, hand):
+    sub = df[
+        df["kind"].eq("landmarks")
+        & df["condition"].eq("TEMPLATE")
+        & df["handedness"].eq(hand)
+    ].copy()
+
+    if len(sub) == 0:
+        raise RuntimeError(f"No TEMPLATE landmark rows found in CSV for hand={hand}")
+
+    for _, row in sub.iterrows():
+        arr = parse_json_3_landmarks(row.get("landmarks_json", ""))
+        if arr is not None:
+            return arr
+
+    raise RuntimeError(f"Template landmarks could not be parsed for hand={hand}")
+
+
+# ======================================================
+# GEOMETRY
+# ======================================================
+
+def get_affine_from_3pts(src3, dst3):
+    src = np.asarray(src3, dtype=np.float32)
+    dst = np.asarray(dst3, dtype=np.float32)
+
+    if src.shape != (3, 2) or dst.shape != (3, 2):
+        raise ValueError("Expected 3 source landmarks and 3 template landmarks.")
+
+    return cv2.getAffineTransform(src, dst)
+
+
+def apply_affine_to_poly(M, poly_xy):
+    poly = np.asarray(poly_xy, dtype=np.float32)
+    ones = np.ones((poly.shape[0], 1), dtype=np.float32)
+    poly_h = np.hstack([poly, ones])
+    return (M @ poly_h.T).T
+
+
+def poly_union_mask(h, w, polys):
+    union = np.zeros((h, w), dtype=np.uint8)
+
+    for poly in polys:
+        pts = np.round(poly).astype(np.int32)
+        pts[:, 0] = np.clip(pts[:, 0], 0, w - 1)
+        pts[:, 1] = np.clip(pts[:, 1], 0, h - 1)
+
+        temp = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(temp, [pts], 1)
+        union |= temp
+
+    return union
+
+
+def contour_area_sum(polys):
+    total = 0.0
+
+    for poly in polys:
+        poly = np.asarray(poly, dtype=np.float32)
+        if len(poly) >= 3:
+            total += abs(float(cv2.contourArea(poly)))
+
+    return total
+
+
+# ======================================================
+# FILTERS / REPLICATES
+# ======================================================
+
+def apply_filters(file_meta):
+    out = file_meta.copy()
+
+    if FILTER_SUBJECTS is not None:
+        keep = {str(x).upper() for x in FILTER_SUBJECTS}
+        out = out[out["subject"].astype(str).str.upper().isin(keep)]
+
+    if FILTER_WAVEFORMS is not None:
+        keep = {str(x).upper() for x in FILTER_WAVEFORMS}
+        out = out[out["waveform_type"].astype(str).str.upper().isin(keep)]
+
+    if FILTER_FREQS_HZ is not None:
+        keep = {int(x) for x in FILTER_FREQS_HZ}
+        out = out[out["freq_hz"].round().astype("Int64").isin(list(keep))]
+
+    if FILTER_HANDS is not None:
+        keep = {str(x).upper() for x in FILTER_HANDS}
+        out = out[out["handedness"].astype(str).str.upper().isin(keep)]
+
+    return out
+
+
+def assign_replicate_rank(file_meta):
+    out = file_meta.copy()
+
+    out["trial_sort"] = out["trial_number"].copy()
+    out["trial_sort"] = out["trial_sort"].fillna(1e12)
+
+    group_cols = ["subject", "waveform_type", "freq_hz", "handedness"]
+
+    out = out.sort_values(
+        group_cols + ["trial_sort", "resolved_file"],
+        kind="stable",
+    )
+
+    out["replicate_rank"] = out.groupby(group_cols).cumcount() + 1
+    out.drop(columns=["trial_sort"], inplace=True)
+
+    return out
+
+
+def add_plot_frequency_columns(df):
+    df = df.copy()
+
+    df["plot_freq_hz"] = pd.to_numeric(df["freq_hz"], errors="coerce")
+    waveform = df["waveform_type"].astype(str).str.upper()
+
+    for wf, offset_hz in DISPLAY_FREQ_OFFSET_HZ_BY_WAVEFORM.items():
+        mask = waveform.eq(str(wf).upper())
+        df.loc[mask, "plot_freq_hz"] = df.loc[mask, "plot_freq_hz"] + float(offset_hz)
+
+    df["plot_freq_khz"] = df["plot_freq_hz"] / 1000.0
+
+    return df
+
+
+def add_analysis_hand_group(df):
+    df = df.copy()
+
+    if POOL_HANDS_FOR_AREA_ANALYSIS:
+        df["analysis_hand_group"] = POOLED_HAND_LABEL
+    else:
+        df["analysis_hand_group"] = df["handedness"]
+
+    return df
+
+
+def ordered_freqs(df, freq_col="plot_freq_hz"):
+    if freq_col not in df.columns:
+        freq_col = "freq_hz"
+
+    present = sorted(
+        int(round(float(x)))
+        for x in df[freq_col].dropna().unique()
+    )
+
+    if FREQUENCY_ORDER_HZ is None:
+        return present
+
+    order = [int(x) for x in FREQUENCY_ORDER_HZ]
+    ordered = [x for x in order if x in present]
+    extras = [x for x in present if x not in ordered]
+
+    return ordered + extras
+
+
+def freq_label(freq_hz):
+    khz = float(freq_hz) / 1000.0
+
+    if khz.is_integer():
+        return f"{int(khz)} kHz"
+
+    return f"{khz:g} kHz"
+
+
+def set_frequency_axis(ax, freqs, rotation=0):
+    positions = list(range(len(freqs)))
+    labels = [freq_label(f) for f in freqs]
+
+    ax.set_xticks(positions)
+    ax.set_xticklabels(labels, rotation=rotation, ha="right" if rotation else "center")
+    ax.set_xlim(-0.5, len(freqs) - 0.5)
+
+
+# ======================================================
+# PARTICIPANT RELABELING
+# ======================================================
+
+def make_participant_id_map(subjects):
+    subjects = sorted(str(s).strip() for s in subjects if str(s).strip())
+
+    manual = {
+        str(k).strip(): str(v).strip()
+        for k, v in PARTICIPANT_ID_MAP.items()
+        if str(k).strip() and str(v).strip()
+    }
+
+    if not ANONYMIZE_PARTICIPANTS:
+        return {s: s for s in subjects}
+
+    out = {}
+    used_ids = set()
+
+    for s in subjects:
+        if s in manual:
+            out[s] = manual[s]
+            used_ids.add(manual[s])
+
+    if AUTO_ASSIGN_MISSING_PARTICIPANT_IDS:
+        next_num = 1
+        for s in subjects:
+            if s in out:
+                continue
+
+            while f"P{next_num:03d}" in used_ids:
+                next_num += 1
+
+            out[s] = f"P{next_num:03d}"
+            used_ids.add(out[s])
+            next_num += 1
+    else:
+        for s in subjects:
+            if s not in out:
+                out[s] = s
+
+    return out
+
+
+def add_participant_ids(df):
+    df = df.copy()
+
+    mapping = make_participant_id_map(df["subject"].astype(str).unique())
+    df["participant_id"] = (
+        df["subject"].astype(str).map(mapping).fillna(df["subject"].astype(str))
+    )
+
+    map_df = pd.DataFrame(
+        [{"subject": k, "participant_id": v} for k, v in mapping.items()]
+    ).sort_values("participant_id")
+
+    map_path = os.path.join(OUT_DIR, "participant_id_mapping.csv")
+    map_df.to_csv(map_path, index=False)
+
+    print("\nParticipant relabeling:")
+    print(map_df.to_string(index=False))
+    print("Mapping saved to:")
+    print(" ", map_path)
+
+    return df
+
+
+# ======================================================
+# AREA COMPUTATION
+# ======================================================
+
+def compute_area_detail(
+    file_meta,
+    landmarks_by_file,
+    polys_by_file,
+    template_imgs,
+    template_lms,
+    masks,
+):
+    rows = []
+
+    for _, row in file_meta.iterrows():
+        f = row["resolved_file"]
+        hand = str(row["handedness"]).upper()
+
+        if hand not in ["L", "R"]:
+            continue
+
+        if f not in landmarks_by_file:
+            print("Skipping missing landmarks:", f)
+            continue
+
+        if f not in polys_by_file:
+            print("Skipping missing polygons:", f)
+            continue
+
+        if hand not in template_imgs or template_imgs[hand] is None:
+            print(f"Skipping {f}; no template image found for hand={hand}")
+            continue
+
+        if hand not in template_lms or template_lms[hand] is None:
+            print(f"Skipping {f}; no template landmarks found for hand={hand}")
+            continue
+
+        tpl_img = template_imgs[hand]
+        tpl_lm = template_lms[hand]
+        h, w = tpl_img.shape[:2]
+
+        source_lm = landmarks_by_file[f]
+        raw_polys = polys_by_file[f]
+
+        try:
+            M = get_affine_from_3pts(source_lm, tpl_lm)
+        except Exception as e:
+            print(f"Skipping affine failure for {os.path.basename(f)}: {e}")
+            continue
+
+        aligned_polys = [apply_affine_to_poly(M, poly) for poly in raw_polys]
+        union_mask = poly_union_mask(h, w, aligned_polys)
+
+        hand_mask = masks.get(hand)
+
+        if hand_mask is not None:
+            union_mask = (union_mask & hand_mask).astype(np.uint8)
+            hand_area_px = int(hand_mask.sum())
+            aligned_union_area_percent_of_hand = (
+                float(union_mask.sum()) / float(hand_area_px)
+            ) * 100.0
+        else:
+            hand_area_px = np.nan
+            aligned_union_area_percent_of_hand = np.nan
+
+        area_px = int(union_mask.sum())
+
+        rows.append({
+            "subject": str(row["subject"]),
+            "waveform_type": str(row["waveform_type"]).upper(),
+            "freq_hz": int(round(float(row["freq_hz"]))),
+            "freq_khz": float(row["freq_hz"]) / 1000.0,
+            "handedness": hand,
+            "trial_number": row["trial_number"],
+            "replicate_rank": (
+                int(row["replicate_rank"])
+                if pd.notna(row["replicate_rank"])
+                else np.nan
+            ),
+            "file": row["file"],
+            "resolved_file": f,
+            "n_polygons": len(raw_polys),
+            "aligned_union_area_px": area_px,
+            "aligned_contour_area_sum_px": contour_area_sum(aligned_polys),
+            "hand_area_px": hand_area_px,
+            "aligned_union_area_percent_of_hand": aligned_union_area_percent_of_hand,
+        })
+
+    return pd.DataFrame(rows)
+
+
+# ======================================================
+# SUMMARIES
+# ======================================================
+
+def join_unique_text(values):
+    vals = sorted(set(str(v) for v in values if str(v) and str(v) != "nan"))
+    return ",".join(vals)
+
+
+def make_subject_frequency_summary(detail_df):
+    if AREA_COL not in detail_df.columns:
+        raise RuntimeError(f"AREA_COL does not exist: {AREA_COL}")
+
+    summary = (
+        detail_df
+        .groupby(
+            [
+                "participant_id",
+                "subject",
+                "waveform_type",
+                "analysis_hand_group",
+                "plot_freq_hz",
+                "plot_freq_khz",
+            ],
+            as_index=False,
+        )
+        .agg(
+            handedness_values=("handedness", join_unique_text),
+            original_freq_hz_values=("freq_hz", join_unique_text),
+            n_replicates=("replicate_rank", "count"),
+            mean_area=(AREA_COL, "mean"),
+            sd_replicates_area=(AREA_COL, "std"),
+            median_area=(AREA_COL, "median"),
+            min_area=(AREA_COL, "min"),
+            max_area=(AREA_COL, "max"),
+        )
+    )
+
+    summary["sd_replicates_area"] = summary["sd_replicates_area"].fillna(0.0)
+    summary["sem_replicates_area"] = (
+        summary["sd_replicates_area"] / np.sqrt(summary["n_replicates"])
+    )
+    summary["sem_replicates_area"] = summary["sem_replicates_area"].fillna(0.0)
+
+    return summary
+
+
+def add_within_participant_normalization(subject_freq_df):
+    df = subject_freq_df.copy()
+
+    df["area_percent_of_participant_mean"] = np.nan
+    df["area_percent_of_baseline_freq"] = np.nan
+
+    group_cols = ["participant_id", "subject", "waveform_type", "analysis_hand_group"]
+
+    for _, idx in df.groupby(group_cols).groups.items():
+        g = df.loc[idx].copy()
+
+        participant_mean = g["mean_area"].mean()
+        if participant_mean > 0:
+            df.loc[idx, "area_percent_of_participant_mean"] = (
+                df.loc[idx, "mean_area"] / participant_mean
+            ) * 100.0
+
+        baseline = g[g["plot_freq_hz"].eq(int(BASELINE_FREQ_HZ))]
+        if len(baseline) > 0:
+            baseline_area = float(baseline.iloc[0]["mean_area"])
+            if baseline_area > 0:
+                df.loc[idx, "area_percent_of_baseline_freq"] = (
+                    df.loc[idx, "mean_area"] / baseline_area
+                ) * 100.0
+
+    return df
+
+
+def make_group_summary(subject_freq_norm_df):
+    group_cols = ["waveform_type", "analysis_hand_group", "plot_freq_hz", "plot_freq_khz"]
+
+    abs_summary = (
+        subject_freq_norm_df
+        .groupby(group_cols, as_index=False)
+        .agg(
+            n_participants=("participant_id", "count"),
+            group_mean_area=("mean_area", "mean"),
+            group_sd_between_participants=("mean_area", "std"),
+            group_median_area=("mean_area", "median"),
+            group_min_subject_area=("mean_area", "min"),
+            group_max_subject_area=("mean_area", "max"),
+        )
+    )
+
+    abs_summary["group_sd_between_participants"] = (
+        abs_summary["group_sd_between_participants"].fillna(0.0)
+    )
+    abs_summary["group_sem_between_participants"] = (
+        abs_summary["group_sd_between_participants"]
+        / np.sqrt(abs_summary["n_participants"])
+    )
+    abs_summary["group_sem_between_participants"] = (
+        abs_summary["group_sem_between_participants"].fillna(0.0)
+    )
+
+    if NORMALIZATION_MODE == "baseline":
+        norm_col = "area_percent_of_baseline_freq"
+    else:
+        norm_col = "area_percent_of_participant_mean"
+
+    norm_summary = (
+        subject_freq_norm_df
+        .dropna(subset=[norm_col])
+        .groupby(group_cols, as_index=False)
+        .agg(
+            n_participants=("participant_id", "count"),
+            group_mean_normalized_area=(norm_col, "mean"),
+            group_sd_normalized_area=(norm_col, "std"),
+            group_median_normalized_area=(norm_col, "median"),
+        )
+    )
+
+    norm_summary["group_sd_normalized_area"] = (
+        norm_summary["group_sd_normalized_area"].fillna(0.0)
+    )
+    norm_summary["group_sem_normalized_area"] = (
+        norm_summary["group_sd_normalized_area"]
+        / np.sqrt(norm_summary["n_participants"])
+    )
+    norm_summary["group_sem_normalized_area"] = (
+        norm_summary["group_sem_normalized_area"].fillna(0.0)
+    )
+
+    return abs_summary, norm_summary
+
+
+# ======================================================
+# PLOTTING HELPERS
+# ======================================================
+
+def area_ylabel():
+    if AREA_COL == "aligned_union_area_percent_of_hand":
+        return "Percept area (% of hand area)"
+
+    return "Percept area (aligned template pixels)"
+
+
+def normalized_ylabel():
+    if NORMALIZATION_MODE == "baseline":
+        return f"Area (% of {freq_label(BASELINE_FREQ_HZ)} area)"
+
+    return "Area (% of participant mean across frequencies)"
+
+
+def save_fig(fig, name):
+    png = os.path.join(PLOTS_DIR, name + ".png")
+    pdf = os.path.join(PLOTS_DIR, name + ".pdf")
+
+    fig.savefig(png, dpi=SAVE_DPI, bbox_inches="tight")
+    fig.savefig(pdf, dpi=SAVE_DPI, bbox_inches="tight")
+
+    print("Wrote:", png)
+    print("Wrote:", pdf)
+
+
+def make_participant_color_map(participant_ids):
+    participant_ids = sorted(str(s) for s in participant_ids)
+    cmap = plt.get_cmap("tab20", max(len(participant_ids), 1))
+
+    return {
+        participant_id: cmap(i % cmap.N)
+        for i, participant_id in enumerate(participant_ids)
+    }
+
+
+def apply_common_axes_format(ax):
+    ax.grid(True, axis="y", alpha=0.25)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
+def safe_label(s):
+    return str(s).replace(" ", "_").replace("/", "-")
+
+
+# ======================================================
+# PLOTS
+# ======================================================
+
+def plot_absolute_area_group_trend(detail_df, subject_freq_df, group_abs_df):
+    for (waveform, hand_group), sub_subject in subject_freq_df.groupby(["waveform_type", "analysis_hand_group"]):
+        sub_detail = detail_df[
+            detail_df["waveform_type"].eq(waveform)
+            & detail_df["analysis_hand_group"].eq(hand_group)
+        ].copy()
+
+        group = group_abs_df[
+            group_abs_df["waveform_type"].eq(waveform)
+            & group_abs_df["analysis_hand_group"].eq(hand_group)
+        ].copy()
+
+        if len(sub_subject) == 0 or len(group) == 0:
+            continue
+
+        freqs = ordered_freqs(sub_subject)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        participant_ids = sorted(sub_subject["participant_id"].astype(str).unique())
+        colors = make_participant_color_map(participant_ids)
+
+        fig, ax = plt.subplots(figsize=(8.8, 5.6))
+
+        if SHOW_REPLICATE_POINTS:
+            for _, r in sub_detail.iterrows():
+                freq = int(round(float(r["plot_freq_hz"])))
+                if freq not in xpos:
+                    continue
+
+                participant_id = str(r["participant_id"])
+                rep = int(r["replicate_rank"]) if pd.notna(r["replicate_rank"]) else 1
+                jitter = (rep - 2) * 0.045
+
+                ax.scatter(
+                    xpos[freq] + jitter,
+                    r[AREA_COL],
+                    s=28,
+                    alpha=0.28,
+                    color=colors.get(participant_id, "gray"),
+                    edgecolors="none",
+                    zorder=2,
+                )
+
+        for participant_id, g in sub_subject.groupby("participant_id"):
+            g = g.copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.plot(
+                g["_x"],
+                g["mean_area"],
+                marker="o",
+                linewidth=1.3,
+                markersize=4.5,
+                alpha=0.65,
+                color=colors.get(str(participant_id), "gray"),
+                label=str(participant_id),
+                zorder=4,
+            )
+
+        group["_x"] = group["plot_freq_hz"].round().astype(int).map(xpos)
+        group = group.dropna(subset=["_x"]).sort_values("_x")
+
+        ax.errorbar(
+            group["_x"],
+            group["group_mean_area"],
+            yerr=group["group_sem_between_participants"],
+            marker="o",
+            linewidth=3.2,
+            markersize=7,
+            capsize=5,
+            color="black",
+            label="Group mean +/- SEM",
+            zorder=10,
+        )
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency")
+        ax.set_ylabel(area_ylabel())
+        ax.set_title(f"{waveform}: absolute percept area across frequency, hand group {hand_group}")
+        ax.set_ylim(bottom=0)
+        apply_common_axes_format(ax)
+
+        ax.legend(
+            title="Participant",
+            bbox_to_anchor=(1.02, 1),
+            loc="upper left",
+            frameon=False,
+            fontsize=8,
+        )
+
+        save_fig(fig, f"absolute_area_group_trend_{waveform}_handgroup-{safe_label(hand_group)}")
+        plt.close(fig)
+
+
+def plot_absolute_area_waveform_comparison(group_abs_df):
+    for hand_group, sub in group_abs_df.groupby("analysis_hand_group"):
+        sub = sub.copy()
+        if len(sub) == 0:
+            continue
+
+        freqs = ordered_freqs(sub)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        fig, ax = plt.subplots(figsize=(8.2, 5.4))
+
+        for waveform, g in sub.groupby("waveform_type"):
+            g = g.copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.errorbar(
+                g["_x"],
+                g["group_mean_area"],
+                yerr=g["group_sem_between_participants"],
+                marker="o",
+                linewidth=2.8,
+                markersize=6.5,
+                capsize=4,
+                label=str(waveform),
+            )
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency")
+        ax.set_ylabel(area_ylabel())
+        ax.set_title(f"Absolute percept area across frequency by waveform, hand group {hand_group}")
+        ax.set_ylim(bottom=0)
+        apply_common_axes_format(ax)
+        ax.legend(title="Waveform", frameon=False)
+
+        save_fig(fig, f"absolute_area_waveform_comparison_handgroup-{safe_label(hand_group)}")
+        plt.close(fig)
+
+
+def plot_absolute_area_participant_panels(detail_df, subject_freq_df):
+    for (waveform, hand_group), sub_subject in subject_freq_df.groupby(["waveform_type", "analysis_hand_group"]):
+        sub_detail = detail_df[
+            detail_df["waveform_type"].eq(waveform)
+            & detail_df["analysis_hand_group"].eq(hand_group)
+        ].copy()
+
+        participant_ids = sorted(sub_subject["participant_id"].astype(str).unique())
+        if len(participant_ids) == 0:
+            continue
+
+        n_cols = min(4, len(participant_ids))
+        n_rows = int(np.ceil(len(participant_ids) / n_cols))
+
+        fig, axes = plt.subplots(
+            n_rows,
+            n_cols,
+            figsize=(4.0 * n_cols, 3.2 * n_rows),
+            sharex=True,
+            sharey=True,
+        )
+
+        axes = np.array(axes).reshape(-1)
+
+        all_freqs = ordered_freqs(sub_subject)
+        xpos = {f: i for i, f in enumerate(all_freqs)}
+
+        for ax_i, participant_id in enumerate(participant_ids):
+            ax = axes[ax_i]
+
+            g_mean = sub_subject[
+                sub_subject["participant_id"].astype(str).eq(participant_id)
+            ].copy()
+
+            g_detail = sub_detail[
+                sub_detail["participant_id"].astype(str).eq(participant_id)
+            ].copy()
+
+            if SHOW_REPLICATE_POINTS:
+                for _, r in g_detail.iterrows():
+                    freq = int(round(float(r["plot_freq_hz"])))
+                    if freq not in xpos:
+                        continue
+
+                    rep = int(r["replicate_rank"]) if pd.notna(r["replicate_rank"]) else 1
+                    jitter = (rep - 2) * 0.045
+
+                    ax.scatter(
+                        xpos[freq] + jitter,
+                        r[AREA_COL],
+                        s=24,
+                        alpha=0.35,
+                        color="gray",
+                        edgecolors="none",
+                    )
+
+            g_mean["_x"] = g_mean["plot_freq_hz"].round().astype(int).map(xpos)
+            g_mean = g_mean.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.errorbar(
+                g_mean["_x"],
+                g_mean["mean_area"],
+                yerr=g_mean["sem_replicates_area"],
+                marker="o",
+                linewidth=2.2,
+                markersize=5,
+                capsize=3,
+                color="black",
+            )
+
+            ax.set_title(str(participant_id))
+            ax.set_ylim(bottom=0)
+            apply_common_axes_format(ax)
+            set_frequency_axis(ax, all_freqs, rotation=45)
+
+        for j in range(len(participant_ids), len(axes)):
+            axes[j].axis("off")
+
+        fig.suptitle(
+            f"{waveform}: absolute percept area by participant, hand group {hand_group}",
+            fontsize=14,
+            y=1.02,
+        )
+
+        fig.supxlabel("Frequency")
+        fig.supylabel(area_ylabel())
+
+        save_fig(fig, f"absolute_area_participant_panels_{waveform}_handgroup-{safe_label(hand_group)}")
+        plt.close(fig)
+
+
+def plot_normalized_group_trend(subject_freq_norm_df, group_norm_df):
+    if NORMALIZATION_MODE == "baseline":
+        norm_col = "area_percent_of_baseline_freq"
+    else:
+        norm_col = "area_percent_of_participant_mean"
+
+    for (waveform, hand_group), sub_subject in subject_freq_norm_df.groupby(["waveform_type", "analysis_hand_group"]):
+        sub_subject = sub_subject.dropna(subset=[norm_col]).copy()
+
+        group = group_norm_df[
+            group_norm_df["waveform_type"].eq(waveform)
+            & group_norm_df["analysis_hand_group"].eq(hand_group)
+        ].copy()
+
+        if len(sub_subject) == 0 or len(group) == 0:
+            continue
+
+        freqs = ordered_freqs(sub_subject)
+        xpos = {f: i for i, f in enumerate(freqs)}
+
+        participant_ids = sorted(sub_subject["participant_id"].astype(str).unique())
+        colors = make_participant_color_map(participant_ids)
+
+        fig, ax = plt.subplots(figsize=(8.8, 5.6))
+
+        for participant_id, g in sub_subject.groupby("participant_id"):
+            g = g.copy()
+            g["_x"] = g["plot_freq_hz"].round().astype(int).map(xpos)
+            g = g.dropna(subset=["_x"]).sort_values("_x")
+
+            ax.plot(
+                g["_x"],
+                g[norm_col],
+                marker="o",
+                linewidth=1.3,
+                markersize=4.5,
+                alpha=0.65,
+                color=colors.get(str(participant_id), "gray"),
+                label=str(participant_id),
+            )
+
+        group["_x"] = group["plot_freq_hz"].round().astype(int).map(xpos)
+        group = group.dropna(subset=["_x"]).sort_values("_x")
+
+        ax.errorbar(
+            group["_x"],
+            group["group_mean_normalized_area"],
+            yerr=group["group_sem_normalized_area"],
+            marker="o",
+            linewidth=3.2,
+            markersize=7,
+            capsize=5,
+            color="black",
+            label="Group mean +/- SEM",
+            zorder=10,
+        )
+
+        ax.axhline(100, linestyle="--", linewidth=1, color="gray", alpha=0.7)
+
+        set_frequency_axis(ax, freqs)
+        ax.set_xlabel("Frequency")
+        ax.set_ylabel(normalized_ylabel())
+        ax.set_title(f"{waveform}: normalized percept area across frequency, hand group {hand_group}")
+        apply_common_axes_format(ax)
+
+        ax.legend(
+            title="Participant",
+            bbox_to_anchor=(1.02, 1),
+            loc="upper left",
+            frameon=False,
+            fontsize=8,
+        )
+
+        save_fig(fig, f"normalized_area_group_trend_{waveform}_handgroup-{safe_label(hand_group)}")
+        plt.close(fig)
+
+
+# ======================================================
+# MAIN
+# ======================================================
+
+def main():
+    if not os.path.exists(CSV_PATH):
+        raise RuntimeError(f"CSV not found: {CSV_PATH}")
+
+    print("Reading:")
+    print(" ", CSV_PATH)
+
+    df = pd.read_csv(CSV_PATH)
+    df = normalize_df(df)
+
+    required_cols = [
+        "file",
+        "kind",
+        "handedness",
+        "subject",
+        "waveform_type",
+        "freq_hz",
+        "trial_number",
+        "polygon",
+        "landmarks_json",
+    ]
+
+    missing = [c for c in required_cols if c not in df.columns]
+    if missing:
+        raise RuntimeError(f"CSV missing required columns: {missing}")
+
+    if WARN_DUPLICATE_META_LANDMARKS:
+        write_duplicate_annotation_report(df)
+
+    landmarks_by_file = build_landmarks_by_file(df)
+    polys_by_file = build_polys_by_file(df)
+
+    file_meta = build_file_metadata(df)
+
+    file_meta = file_meta[file_meta["resolved_file"].isin(polys_by_file.keys())].copy()
+    file_meta = file_meta[file_meta["resolved_file"].isin(landmarks_by_file.keys())].copy()
+    file_meta = file_meta[file_meta["handedness"].isin(["L", "R"])].copy()
+    file_meta = file_meta[file_meta["waveform_type"].isin(["AM", "FM"])].copy()
+    file_meta = file_meta[file_meta["freq_hz"].notna()].copy()
+    file_meta = file_meta[file_meta["subject"].astype(str).str.strip() != ""].copy()
+
+    file_meta = assign_replicate_rank(file_meta)
+    file_meta = apply_filters(file_meta)
+
+    if len(file_meta) == 0:
+        print("No files remain after filtering.")
+        return
+
+    hands_needed = sorted(file_meta["handedness"].dropna().astype(str).str.upper().unique())
+
+    template_paths = find_template_paths(df)
+
+    print("\nHands included:", hands_needed)
+    print("\nUsing templates:")
+    for h in hands_needed:
+        print(f"  {h}:", template_paths.get(h))
+
+    template_imgs = {}
+    template_lms = {}
+    masks = {}
+
+    for hand in hands_needed:
+        template_path = template_paths.get(hand)
+
+        if template_path is None or not os.path.exists(template_path):
+            print(f"WARNING: no template path found for hand={hand}. Data for this hand will be skipped.")
+            template_imgs[hand] = None
+            template_lms[hand] = None
+            masks[hand] = None
+            continue
+
+        template_imgs[hand] = render_pdf_page(template_path, PDF_ZOOM)
+        template_lms[hand] = get_template_landmarks_from_csv(df, hand)
+
+        if USE_HAND_MASKS:
+            masks[hand] = load_mask(
+                MANUAL_MASK_PATHS.get(hand),
+                template_imgs[hand].shape[:2],
+            )
+
+            if masks[hand] is None:
+                print(f"WARNING: USE_HAND_MASKS=True but no valid mask found for {hand}.")
+        else:
+            masks[hand] = None
+
+    print("\nFiles included:", len(file_meta))
+    print(
+        file_meta[
+            [
+                "subject",
+                "waveform_type",
+                "freq_hz",
+                "handedness",
+                "trial_number",
+                "replicate_rank",
+            ]
+        ]
+        .sort_values(
+            [
+                "subject",
+                "waveform_type",
+                "freq_hz",
+                "handedness",
+                "replicate_rank",
+            ]
+        )
+        .to_string(index=False)
+    )
+
+    detail_df = compute_area_detail(
+        file_meta=file_meta,
+        landmarks_by_file=landmarks_by_file,
+        polys_by_file=polys_by_file,
+        template_imgs=template_imgs,
+        template_lms=template_lms,
+        masks=masks,
+    )
+
+    if len(detail_df) == 0:
+        print("No area records were computed.")
+        return
+
+    detail_df = add_participant_ids(detail_df)
+    detail_df = add_plot_frequency_columns(detail_df)
+    detail_df = add_analysis_hand_group(detail_df)
+
+    print("\nFrequency plotting check:")
+    print(
+        detail_df[
+            ["waveform_type", "freq_hz", "plot_freq_hz", "freq_khz", "plot_freq_khz"]
+        ]
+        .drop_duplicates()
+        .sort_values(["waveform_type", "freq_hz"])
+        .to_string(index=False)
+    )
+
+    print("\nHand pooling check:")
+    print(
+        detail_df[
+            ["participant_id", "subject", "handedness", "analysis_hand_group"]
+        ]
+        .drop_duplicates()
+        .sort_values(["participant_id", "handedness"])
+        .to_string(index=False)
+    )
+
+    detail_path = os.path.join(OUT_DIR, "area_detail_by_file_replicate.csv")
+    detail_df.to_csv(detail_path, index=False)
+
+    print("\nWrote detail CSV:")
+    print(" ", detail_path)
+
+    subject_freq = make_subject_frequency_summary(detail_df)
+    subject_freq_norm = add_within_participant_normalization(subject_freq)
+
+    group_abs, group_norm = make_group_summary(subject_freq_norm)
+
+    subject_freq_path = os.path.join(OUT_DIR, "area_subject_frequency_means.csv")
+    group_abs_path = os.path.join(OUT_DIR, "area_group_frequency_summary_absolute.csv")
+    group_norm_path = os.path.join(OUT_DIR, "area_group_frequency_summary_normalized.csv")
+
+    subject_freq_norm.to_csv(subject_freq_path, index=False)
+    group_abs.to_csv(group_abs_path, index=False)
+    group_norm.to_csv(group_norm_path, index=False)
+
+    print("\nWrote summary CSVs:")
+    print(" ", subject_freq_path)
+    print(" ", group_abs_path)
+    print(" ", group_norm_path)
+
+    print("\nAbsolute group summary:")
+    print(group_abs.to_string(index=False))
+
+    print("\nNormalized group summary:")
+    print(group_norm.to_string(index=False))
+
+    if MAKE_GROUP_ABSOLUTE_PLOTS:
+        plot_absolute_area_group_trend(
+            detail_df=detail_df,
+            subject_freq_df=subject_freq_norm,
+            group_abs_df=group_abs,
+        )
+
+    if MAKE_WAVEFORM_COMPARISON_PLOT:
+        plot_absolute_area_waveform_comparison(group_abs)
+
+    if MAKE_PARTICIPANT_PANEL_PLOTS:
+        plot_absolute_area_participant_panels(
+            detail_df=detail_df,
+            subject_freq_df=subject_freq_norm,
+        )
+
+    if MAKE_NORMALIZED_GROUP_PLOTS:
+        plot_normalized_group_trend(
+            subject_freq_norm_df=subject_freq_norm,
+            group_norm_df=group_norm,
+        )
+
+    print("\nDONE.")
+    print("Output folder:")
+    print(" ", OUT_DIR)
+    print("\nPlots folder:")
+    print(" ", PLOTS_DIR)
+
+
+if __name__ == "__main__":
+    main()
